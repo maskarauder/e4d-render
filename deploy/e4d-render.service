@@ -1,0 +1,43 @@
+[Unit]
+Description=e4d-render OSRS 3D replay webhook relay and headless MP4 worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=e4drender
+Group=e4drender
+WorkingDirectory=/var/lib/e4d-render
+ExecStart=/usr/local/bin/e4d-render serve --config /etc/e4d-render/config.json --json-logs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+
+# Resource isolation (example tuned for a 4 vCPU / 8 GiB RAM shared VPS):
+# Keeps >=2 full vCPUs and >6 GiB RAM free for co-hosted web and proxy services.
+CPUQuota=200%
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=1G
+MemoryMax=1536M
+TasksMax=64
+
+# Filesystem & privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+ReadWritePaths=/var/lib/e4d-render
+
+[Install]
+WantedBy=multi-user.target

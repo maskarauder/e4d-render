@@ -1,0 +1,910 @@
+use axum::extract::Multipart;
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::Router;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+use e4d_render::cache::openrs2::OpenRs2Cache;
+use e4d_render::cache::AssetStore;
+use e4d_render::config::{
+    generate_route_token, hash_token_hex, validate_discord_webhook_url, verify_token_hash,
+    LocalWatchConfig, RequestRenderOverrides, RouteConfig, ServiceConfig,
+};
+use e4d_render::discord::{
+    append_thread_id, build_e4d_filename, build_mp4_filename, prepare_video_payload, DiscordClient,
+};
+use e4d_render::e4d::Recording;
+use e4d_render::local_watch::{
+    lookup_embertide_share_url, sanitize_public_embertide_url, LocalClipMatcher,
+};
+use e4d_render::queue::create_local_queue;
+use e4d_render::scene::CameraConfig;
+use e4d_render::server::{build_router, AppState};
+use e4d_render::worker::WorkerPool;
+use e4d_render::{compute_time_window, resolve_resolution_preset, RenderOptions, TrimMode};
+
+#[test]
+fn route_token_hash_and_ssrf_allowlist() {
+    let tok = generate_route_token();
+    assert!(tok.len() >= 40);
+    let hash = hash_token_hex(&tok);
+    assert_eq!(hash.len(), 64);
+    assert!(verify_token_hash(&tok, &hash));
+    assert!(!verify_token_hash("wrong-token", &hash));
+
+    // Valid Discord webhook URLs pass
+    assert!(validate_discord_webhook_url(
+        "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345",
+        false
+    )
+    .is_ok());
+    assert!(validate_discord_webhook_url(
+        "https://ptb.discord.com/api/v10/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345",
+        false
+    )
+    .is_ok());
+
+    // SSRF / non-Discord URLs rejected when allow_insecure_upstream = false
+    assert!(validate_discord_webhook_url("http://169.254.169.254/latest/meta-data/", false).is_err());
+    assert!(validate_discord_webhook_url("http://127.0.0.1:8091/stats", false).is_err());
+    assert!(validate_discord_webhook_url("https://evil.example/api/webhooks/123/abcdef0123456789", false).is_err());
+    assert!(validate_discord_webhook_url("https://discord.com/api/channels/123/messages", false).is_err());
+    assert!(validate_discord_webhook_url("https://user:pass@discord.com/api/webhooks/123/abcdef0123456789", false).is_err());
+
+    // Localhost test server allowed ONLY when allow_insecure_upstream = true
+    assert!(validate_discord_webhook_url("http://127.0.0.1:19999/webhook", true).is_ok());
+    assert!(validate_discord_webhook_url("http://169.254.169.254/meta", true).is_err());
+}
+
+#[test]
+fn prepare_video_payload_replaces_attachment_image_and_strips_internal_keys() {
+    let dink = json!({
+        "content": "",
+        "type": "DEATH",
+        "playerName": "Maskarauder",
+        "e4d_render": { "camera": "orbit", "duration": 15 },
+        "embeds": [{
+            "title": "Death",
+            "description": "Maskarauder has died to Jal-Xil!",
+            "image": { "url": "attachment://death_maskarauder.png" },
+            "thumbnail": { "url": "https://oldschool.runescape.wiki/images/Bones.png" },
+            "fields": [{ "name": "Location", "value": "The Inferno" }]
+        }]
+    });
+    let raw = serde_json::to_string(&dink).unwrap();
+
+    // Default (keep_screenshot = false): strips attachment:// image + e4d_render, preserves thumbnail & fields
+    let out = prepare_video_payload(Some(&raw), false, None, None);
+    assert!(out.get("e4d_render").is_none());
+    let emb = &out["embeds"][0];
+    assert!(emb.get("image").is_none());
+    assert_eq!(emb["thumbnail"]["url"], "https://oldschool.runescape.wiki/images/Bones.png");
+    assert_eq!(emb["fields"][0]["value"], "The Inferno");
+
+    // keep_screenshot = true: keeps embed image intact
+    let kept = prepare_video_payload(Some(&raw), true, None, None);
+    assert_eq!(kept["embeds"][0]["image"]["url"], "attachment://death_maskarauder.png");
+
+    // Embertide share URL + .e4d attachment: links embed title and adds 3D Replay field
+    let linked = prepare_video_payload(
+        Some(&raw),
+        false,
+        Some("https://embertide.gg/watch/?share=tok123"),
+        Some("clip.e4d"),
+    );
+    assert_eq!(
+        linked["embeds"][0]["url"],
+        "https://embertide.gg/watch/?share=tok123"
+    );
+    let fields = linked["embeds"][0]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[1]["name"], "3D Replay");
+    let field_val = fields[1]["value"].as_str().unwrap();
+    assert!(field_val.contains("https://embertide.gg/watch/?share=tok123"));
+    assert!(field_val.contains(".e4d"));
+
+    // Attached .e4d without Embertide share link: adds drag-and-drop link to embertide.gg/watch/
+    let e4d_only = prepare_video_payload(Some(&raw), false, None, Some("clip.e4d"));
+    assert!(e4d_only["embeds"][0].get("url").is_none());
+    let f_e4d = e4d_only["embeds"][0]["fields"].as_array().unwrap();
+    assert_eq!(f_e4d[1]["name"], "3D Replay");
+    assert!(f_e4d[1]["value"]
+        .as_str()
+        .unwrap()
+        .contains("https://embertide.gg/watch/"));
+}
+
+#[test]
+fn thread_id_and_filename_helpers() {
+    let base = "https://discord.com/api/webhooks/123/tokenvalue0123456789";
+    assert_eq!(
+        append_thread_id(base, Some("987654321")),
+        "https://discord.com/api/webhooks/123/tokenvalue0123456789?thread_id=987654321"
+    );
+    // Reject non-numeric injection attempts
+    assert_eq!(append_thread_id(base, Some("123&wait=true")), base);
+    assert_eq!(
+        build_mp4_filename("Maskarauder", Some("death")),
+        "Maskarauder_death.mp4"
+    );
+    assert_eq!(
+        build_e4d_filename(
+            Some("osrs-20261108-2340-maskarauder-clip-death-abc.e4d"),
+            "Maskarauder",
+            Some("death")
+        ),
+        "osrs-20261108-2340-maskarauder-clip-death-abc.e4d"
+    );
+    assert_eq!(
+        build_e4d_filename(None, "Maskarauder", Some("death")),
+        "Maskarauder_death.e4d"
+    );
+    assert_eq!(resolve_resolution_preset("fixed"), Some((768, 504)));
+    assert_eq!(resolve_resolution_preset("fixed-raw"), Some((512, 334)));
+    assert_eq!(resolve_resolution_preset("540p"), Some((960, 540)));
+    assert_eq!(resolve_resolution_preset("720p"), Some((1280, 720)));
+}
+
+#[test]
+fn gzip_bomb_is_rejected_by_decompression_limit() {
+    // 256 KiB of zeros compresses to ~300 bytes of gzip; limit to 32 KiB must fail cleanly.
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&vec![b' '; 256 * 1024]).unwrap();
+    let gz = enc.finish().unwrap();
+    assert!(gz.len() < 4096);
+
+    let err = Recording::load_from_bytes(&gz, 32 * 1024).unwrap_err();
+    let msg = format!("{:#}", err);
+    assert!(
+        msg.contains("exceeds limit"),
+        "expected decompression limit error, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn trim_modes_preserve_tail_and_trigger() {
+    let sample_ndjson = concat!(
+        "{\"type\":\"mccr.header\",\"format\":\"mccr/0.1\",\"osrs\":{\"cache_revision\":242},\"place_id\":\"surface\",\"actors\":[{\"id\":\"player\",\"name\":\"Tester\"}],\"clip\":{\"title\":\"Death\",\"reason\":\"death\",\"at_s\":30.0}}\n",
+        "{\"type\":\"osrs.environment\",\"elapsed_s\":45.0,\"payload\":{\"sky_color\":0}}\n"
+    );
+    let rec = Recording::load_from_bytes(sample_ndjson.as_bytes(), 1024 * 1024).unwrap();
+    let base = RenderOptions {
+        width: 960,
+        height: 540,
+        fps: 30,
+        start_s: 0.0,
+        max_duration_s: Some(15.0),
+        trim_mode: TrimMode::Tail,
+        camera: CameraConfig::default(),
+        crf: 24,
+        preset: "veryfast".into(),
+        threads: Some(1),
+        ffmpeg_bin: "ffmpeg".into(),
+        show_hud: true,
+        enable_audio: true,
+        include_voice: true,
+        voice_audio: None,
+        thumbnail_image: None,
+        cache_id_override: None,
+        dump_frame_png: None,
+        deadline: None,
+        low_priority: false,
+    };
+
+    let (s_tail, e_tail) = compute_time_window(&rec, &base);
+    assert!((s_tail - 30.0).abs() < 1e-6 && (e_tail - 45.0).abs() < 1e-6);
+
+    let mut trig = base.clone();
+    trig.trim_mode = TrimMode::AroundTrigger;
+    let (s_tr, e_tr) = compute_time_window(&rec, &trig);
+    assert!((e_tr - 33.5).abs() < 1e-6 && (s_tr - 18.5).abs() < 1e-6);
+
+    let mut start = base.clone();
+    start.trim_mode = TrimMode::Start;
+    start.start_s = 5.0;
+    let (s_st, e_st) = compute_time_window(&rec, &start);
+    assert!((s_st - 5.0).abs() < 1e-6 && (e_st - 20.0).abs() < 1e-6);
+}
+
+#[derive(Debug, Clone)]
+struct CapturedDiscordPost {
+    payload_json: Option<Value>,
+    files: Vec<(String, String, String, Vec<u8>)>, // (field, filename, content_type, bytes)
+}
+
+#[tokio::test]
+async fn end_to_end_webhook_relay_passthrough_fallback_and_real_render() {
+    // 1. Start mock Discord webhook receiver on 127.0.0.1:0
+    let received: Arc<Mutex<Vec<CapturedDiscordPost>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = Arc::clone(&received);
+    let mock_discord = Router::new().route(
+        "/mock-webhook",
+        post(move |mut mp: Multipart| {
+            let store = Arc::clone(&recv_clone);
+            async move {
+                let mut payload_json = None;
+                let mut files = Vec::new();
+                while let Ok(Some(field)) = mp.next_field().await {
+                    let name = field.name().unwrap_or("").to_string();
+                    let fname = field.file_name().unwrap_or("").to_string();
+                    let ct = field.content_type().unwrap_or("").to_string();
+                    let bytes = field.bytes().await.unwrap_or_default().to_vec();
+                    if name == "payload_json" {
+                        payload_json = serde_json::from_slice(&bytes).ok();
+                    } else {
+                        files.push((name, fname, ct, bytes));
+                    }
+                }
+                store.lock().await.push(CapturedDiscordPost {
+                    payload_json,
+                    files,
+                });
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_discord).await;
+    });
+
+    // 2. Start real e4d-render relay server + worker pool
+    let route_token = generate_route_token();
+    let mut cfg = ServiceConfig::default();
+    cfg.allow_insecure_upstream = true;
+    cfg.cache_dir = ".e4d-cache".into();
+    cfg.worker.concurrency = 1;
+    cfg.worker.max_queue = 8;
+    cfg.worker.render_threads = 2;
+    cfg.defaults.width = 768;
+    cfg.defaults.height = 504;
+    cfg.defaults.fps = 24;
+    cfg.defaults.max_duration_s = 3.0;
+    cfg.routes.push(RouteConfig {
+        id: "test-clan".into(),
+        token_sha256: hash_token_hex(&route_token),
+        discord_webhook_url: format!("http://{}/mock-webhook", mock_addr),
+        render: None,
+    });
+    cfg.validate().unwrap();
+
+    let cfg_arc = Arc::new(cfg);
+    let (q_tx, q_rx) = create_local_queue(cfg_arc.worker.max_queue);
+    let discord = Arc::new(DiscordClient::new().unwrap());
+    let _workers = WorkerPool::spawn(Arc::clone(&cfg_arc), q_rx, Arc::clone(&discord));
+    let app = build_router(Arc::new(AppState {
+        cfg: cfg_arc,
+        queue: q_tx.clone(),
+        discord,
+        local_watcher: None,
+    }));
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(relay_listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", relay_addr);
+
+    // 3a. Health & readiness
+    let hz = client.get(format!("{}/healthz", base)).send().await.unwrap();
+    assert_eq!(hz.status(), 200);
+    let rz = client.get(format!("{}/readyz", base)).send().await.unwrap();
+    assert_eq!(rz.status(), 200);
+
+    // 3b. Bad route token -> 401
+    let unauth = client
+        .post(format!("{}/v1/dink/invalid-token-0123456789", base))
+        .json(&json!({"content": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 3c. Normal Dink multipart (PNG screenshot only, NO .e4d) -> passthrough
+    let fake_png = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
+    let dink_payload = json!({
+        "type": "LOOT",
+        "playerName": "Maskarauder",
+        "embeds": [{
+            "title": "Loot Drop",
+            "description": "Received Twisted bow!",
+            "image": { "url": "attachment://loot.png" }
+        }]
+    });
+    let form_pass = reqwest::multipart::Form::new()
+        .text("payload_json", dink_payload.to_string())
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(fake_png.clone())
+                .file_name("loot.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let resp = client
+        .post(format!("{}/v1/dink/{}", base, route_token))
+        .multipart(form_pass)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "passthrough");
+
+    wait_for_posts(&received, 1, Duration::from_secs(5)).await;
+    {
+        let posts = received.lock().await;
+        assert_eq!(posts[0].files.len(), 1);
+        assert_eq!(posts[0].files[0].1, "loot.png");
+        assert_eq!(
+            posts[0].payload_json.as_ref().unwrap()["embeds"][0]["image"]["url"],
+            "attachment://loot.png"
+        );
+    }
+
+    // 3d. Corrupt .e4d + screenshot -> fallback delivers Dink screenshot!
+    let form_corrupt = reqwest::multipart::Form::new()
+        .text("payload_json", dink_payload.to_string())
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(fake_png.clone())
+                .file_name("loot.png")
+                .mime_str("image/png")
+                .unwrap(),
+        )
+        .part(
+            "e4d",
+            reqwest::multipart::Part::bytes(b"\x1f\x8bnot-actually-valid-gzip".to_vec())
+                .file_name("broken.e4d")
+                .mime_str("application/gzip")
+                .unwrap(),
+        );
+    let resp = client
+        .post(format!("{}/v1/dink/{}", base, route_token))
+        .multipart(form_corrupt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "queued");
+
+    wait_for_posts(&received, 2, Duration::from_secs(10)).await;
+    {
+        let posts = received.lock().await;
+        assert_eq!(posts[1].files[0].1, "loot.png");
+    }
+
+    // 3e. Real .e4d end-to-end render + Discord MP4 delivery (when E4D_TEST_CLIP is set)
+    if let Some(sample_clip) = std::env::var_os("E4D_TEST_CLIP")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+    {
+        let e4d_bytes = std::fs::read(&sample_clip).unwrap();
+        let death_payload = json!({
+            "type": "DEATH",
+            "playerName": "Maskarauder",
+            "e4d_render": { "camera": "follow", "duration": 2.0 },
+            "embeds": [{
+                "title": "Death",
+                "description": "Maskarauder has died!",
+                "image": { "url": "attachment://death.png" }
+            }]
+        });
+        let form_real = reqwest::multipart::Form::new()
+            .text("payload_json", death_payload.to_string())
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(fake_png)
+                    .file_name("death.png")
+                    .mime_str("image/png")
+                    .unwrap(),
+            )
+            .part(
+                "e4d",
+                reqwest::multipart::Part::bytes(e4d_bytes)
+                    .file_name("clip.e4d")
+                    .mime_str("application/gzip")
+                    .unwrap(),
+            );
+        let resp = client
+            .post(format!("{}/v1/dink/{}?res=fixed", base, route_token))
+            .multipart(form_real)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 202);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "queued");
+
+        wait_for_posts(&received, 3, Duration::from_secs(30)).await;
+        let posts = received.lock().await;
+        let post3 = &posts[2];
+        assert_eq!(post3.files.len(), 2, "expected MP4 + attached .e4d");
+        let (field, fname, ct, mp4_bytes) = &post3.files[0];
+        assert_eq!(field, "files[0]");
+        assert!(fname.ends_with(".mp4"), "expected .mp4 filename, got {}", fname);
+        assert_eq!(ct, "video/mp4");
+        assert!(mp4_bytes.len() > 2000, "MP4 too small: {} bytes", mp4_bytes.len());
+        assert_eq!(&mp4_bytes[4..8], b"ftyp", "missing ISO BMFF ftyp header");
+        let (field2, fname2, _, e4d_out) = &post3.files[1];
+        assert_eq!(field2, "files[1]");
+        assert_eq!(fname2, "clip.e4d");
+        assert!(e4d_out.len() > 100);
+        // Embed image attachment:// should have been stripped, while title/description + 3D Replay hint stay intact
+        let pjson = post3.payload_json.as_ref().unwrap();
+        assert!(pjson.get("e4d_render").is_none());
+        assert!(pjson["embeds"][0].get("image").is_none());
+        assert_eq!(pjson["embeds"][0]["title"], "Death");
+        assert_eq!(pjson["embeds"][0]["fields"][0]["name"], "3D Replay");
+    }
+
+    // Exercise RequestRenderOverrides clamping directly too
+    let ov = RequestRenderOverrides {
+        width: Some(9999),
+        height: Some(9999),
+        fps: Some(240),
+        max_duration_s: Some(999.0),
+        ..Default::default()
+    };
+    let eff = ServiceConfig {
+        routes: vec![RouteConfig {
+            id: "r".into(),
+            token_sha256: hash_token_hex(&route_token),
+            discord_webhook_url: "https://discord.com/api/webhooks/123/abcdef0123456789".into(),
+            render: None,
+        }],
+        ..Default::default()
+    };
+    let resolved = eff.resolve_job_settings(&eff.routes[0], &ov);
+    assert!(resolved.render.width <= 1280);
+    assert!(resolved.render.height <= 720);
+    assert!(resolved.render.fps <= 30);
+    assert!(resolved.render.max_duration_s.unwrap() <= 30.0);
+}
+
+async fn wait_for_posts(
+    received: &Arc<Mutex<Vec<CapturedDiscordPost>>>,
+    expected: usize,
+    timeout: Duration,
+) {
+    let start = tokio::time::Instant::now();
+    loop {
+        if received.lock().await.len() >= expected {
+            return;
+        }
+        if start.elapsed() > timeout {
+            panic!(
+                "timed out waiting for {} mock Discord posts (got {})",
+                expected,
+                received.lock().await.len()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn asset_store_trim_heavy_caches_evicts_heavy_and_keeps_configs() {
+    let cache_dir = PathBuf::from(".e4d-cache");
+    if !cache_dir.exists() {
+        return;
+    }
+    let raw = OpenRs2Cache::open_for_revision(&cache_dir, 242, None).unwrap();
+    let assets = AssetStore::new(raw);
+    assets.warm_configs().unwrap();
+
+    // Load a sprite group (Index 8) and a hitsplat def (Index 2).
+    assert!(assets.sprites(440).is_some());
+    assert!(assets.hitsplat(16).is_some());
+
+    let evicted = assets.trim_heavy_caches();
+    assert!(
+        evicted >= 2,
+        "expected >=2 heavy cache entries evicted (sprites + raw/archive), got {}",
+        evicted
+    );
+
+    // Config definitions remain warm and sprites reload seamlessly from local disk cache.
+    assert!(assets.hitsplat(16).is_some());
+    assert!(assets.sprites(440).is_some());
+}
+
+#[tokio::test]
+async fn local_watch_auto_pairs_delayed_clip_and_falls_back_when_none() {
+    let Some(sample_clip) = std::env::var_os("E4D_TEST_CLIP")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+    else {
+        return;
+    };
+
+    let watch_dir = std::env::temp_dir().join(format!(
+        "e4d-watch-test-{}",
+        e4d_render::queue::RenderJob::generate_id()
+    ));
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    let _watch_guard = TempDirGuard(watch_dir.clone());
+
+    // Mock Discord receiver
+    let received: Arc<Mutex<Vec<CapturedDiscordPost>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = Arc::clone(&received);
+    let mock_discord = Router::new().route(
+        "/mock-webhook",
+        post(move |mut mp: Multipart| {
+            let store = Arc::clone(&recv_clone);
+            async move {
+                let mut payload_json = None;
+                let mut files = Vec::new();
+                while let Ok(Some(field)) = mp.next_field().await {
+                    let name = field.name().unwrap_or("").to_string();
+                    let fname = field.file_name().unwrap_or("").to_string();
+                    let ct = field.content_type().unwrap_or("").to_string();
+                    let bytes = field.bytes().await.unwrap_or_default().to_vec();
+                    if name == "payload_json" {
+                        payload_json = serde_json::from_slice(&bytes).ok();
+                    } else {
+                        files.push((name, fname, ct, bytes));
+                    }
+                }
+                store.lock().await.push(CapturedDiscordPost {
+                    payload_json,
+                    files,
+                });
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_discord).await;
+    });
+
+    // Relay server with local_watch enabled (2s wait window for fast tests)
+    let route_token = generate_route_token();
+    let mut cfg = ServiceConfig::default();
+    cfg.allow_insecure_upstream = true;
+    cfg.cache_dir = ".e4d-cache".into();
+    cfg.worker.concurrency = 1;
+    cfg.worker.max_queue = 4;
+    cfg.worker.render_threads = 2;
+    cfg.worker.low_priority = true;
+    cfg.worker.trim_heavy_caches_after_job = true;
+    cfg.defaults.width = 512;
+    cfg.defaults.height = 334;
+    cfg.defaults.fps = 24;
+    cfg.defaults.max_duration_s = 1.5;
+    cfg.local_watch = LocalWatchConfig {
+        dir: Some(watch_dir.to_string_lossy().to_string()),
+        wait_secs: 2,
+        lookback_secs: 5,
+        clips_only: true,
+    };
+    cfg.routes.push(RouteConfig {
+        id: "local-runelite".into(),
+        token_sha256: hash_token_hex(&route_token),
+        discord_webhook_url: format!("http://{}/mock-webhook", mock_addr),
+        render: None,
+    });
+    cfg.validate().unwrap();
+
+    let cfg_arc = Arc::new(cfg);
+    let (q_tx, q_rx) = create_local_queue(cfg_arc.worker.max_queue);
+    let discord = Arc::new(DiscordClient::new().unwrap());
+    let watcher =
+        LocalClipMatcher::from_config(&cfg_arc.local_watch, cfg_arc.worker.max_e4d_compressed_bytes)
+            .map(Arc::new);
+    assert!(watcher.is_some());
+    let _workers = WorkerPool::spawn(Arc::clone(&cfg_arc), q_rx, Arc::clone(&discord));
+    let app = build_router(Arc::new(AppState {
+        cfg: cfg_arc,
+        queue: q_tx.clone(),
+        discord,
+        local_watcher: watcher,
+    }));
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(relay_listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", relay_addr);
+    let fake_png = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
+
+    // 1. Stock Dink webhook arrives with NO .e4d attached -> returns pairing_local_clip immediately.
+    let dink_death = json!({
+        "type": "DEATH",
+        "playerName": "Maskarauder",
+        "embeds": [{
+            "title": "Death",
+            "description": "Maskarauder has died!",
+            "image": { "url": "attachment://death.png" }
+        }]
+    });
+    let form1 = reqwest::multipart::Form::new()
+        .text("payload_json", dink_death.to_string())
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(fake_png.clone())
+                .file_name("death.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let resp1 = client
+        .post(format!("{}/v1/dink/{}", base, route_token))
+        .multipart(form1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), 202);
+    let body1: Value = resp1.json().await.unwrap();
+    assert_eq!(body1["status"], "pairing_local_clip");
+
+    // Simulate Embertide flushing a freshly written clip 350ms after Dink fired
+    // AND updating clip-links.json with the public Embertide 3D viewer URL.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let clip_name = "osrs-20261229-2215-maskarauder-clip-death-test1.e4d";
+    let clip_dest = watch_dir.join(clip_name);
+    let raw_clip = std::fs::read(&sample_clip).unwrap();
+    std::fs::write(&clip_dest, &raw_clip).unwrap();
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 86_400_000;
+    let clip_links = json!({
+        "links": [{
+            "name": clip_name,
+            "title": "Death",
+            "seconds": 25.0,
+            "url": "https://embertide.gg/watch/?share=liveTestShareToken",
+            "expires_at": future_ms,
+            "recording_id": "rec-1",
+            "owner_key": "DO-NOT-LEAK-SECRET"
+        }]
+    });
+    std::fs::write(
+        watch_dir.join("clip-links.json"),
+        serde_json::to_vec(&clip_links).unwrap(),
+    )
+    .unwrap();
+
+    wait_for_posts(&received, 1, Duration::from_secs(30)).await;
+    {
+        let posts = received.lock().await;
+        // When an Embertide 3D share link is present in clip-links.json, the redundant `.e4d`
+        // file attachment is dropped so Discord shows only the MP4 + clean Embertide link.
+        assert_eq!(posts[0].files.len(), 1, "expected MP4 only when Embertide link is present");
+        assert_eq!(posts[0].files[0].2, "video/mp4");
+        assert!(posts[0].files[0].1.ends_with(".mp4"));
+        assert_eq!(&posts[0].files[0].3[4..8], b"ftyp");
+        let pjson = posts[0].payload_json.as_ref().unwrap();
+        assert_eq!(
+            pjson["embeds"][0]["url"],
+            "https://embertide.gg/watch/?share=liveTestShareToken"
+        );
+        let field_val = pjson["embeds"][0]["fields"][0]["value"].as_str().unwrap();
+        assert!(field_val.contains("https://embertide.gg/watch/?share=liveTestShareToken"));
+        assert!(!field_val.contains(".e4d"));
+        assert!(!field_val.contains("DO-NOT-LEAK-SECRET"));
+    }
+
+    // 2. Second stock Dink webhook (no new clip written): must NOT re-claim the previous clip,
+    //    and must fall back to passing through the original Dink PNG after wait_secs.
+    let dink_quest = json!({
+        "type": "QUEST",
+        "playerName": "Maskarauder",
+        "embeds": [{
+            "title": "Quest Complete",
+            "image": { "url": "attachment://quest.png" }
+        }]
+    });
+    let form2 = reqwest::multipart::Form::new()
+        .text("payload_json", dink_quest.to_string())
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(fake_png.clone())
+                .file_name("quest.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let resp2 = client
+        .post(format!("{}/v1/dink/{}", base, route_token))
+        .multipart(form2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 202);
+    wait_for_posts(&received, 2, Duration::from_secs(8)).await;
+    {
+        let posts = received.lock().await;
+        assert_eq!(posts[1].files[0].1, "quest.png");
+        assert_eq!(posts[1].files[0].2, "image/png");
+    }
+
+    // 3. `?watch=0` bypasses local pairing immediately and returns `"status": "passthrough"`.
+    let form3 = reqwest::multipart::Form::new()
+        .text("payload_json", dink_quest.to_string())
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(fake_png)
+                .file_name("instant.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let resp3 = client
+        .post(format!("{}/v1/dink/{}?watch=0", base, route_token))
+        .multipart(form3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), 202);
+    let body3: Value = resp3.json().await.unwrap();
+    assert_eq!(body3["status"], "passthrough");
+    wait_for_posts(&received, 3, Duration::from_secs(3)).await;
+    {
+        let posts = received.lock().await;
+        assert_eq!(posts[2].files[0].1, "instant.png");
+    }
+}
+
+#[test]
+fn quickstart_setup_only_creates_desktop_config_and_reuses_url() {
+    let dir = std::env::temp_dir().join(format!(
+        "e4d-quickstart-test-{}",
+        e4d_render::queue::RenderJob::generate_id()
+    ));
+    let _guard = TempDirGuard(dir.clone());
+    let cfg_path = dir.join("config.json");
+    let watch_dir = dir.join("clips");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_e4d-render");
+    let webhook =
+        "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345";
+
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "quickstart",
+            "--setup-only",
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--discord-webhook",
+            webhook,
+            "--watch-dir",
+            &watch_dir.to_string_lossy(),
+            "--port",
+            "18092",
+        ])
+        .output()
+        .expect("run e4d-render quickstart first time");
+    assert!(
+        out1.status.success(),
+        "quickstart run 1 failed: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let cfg = ServiceConfig::load(&cfg_path).unwrap();
+    assert_eq!(cfg.listen, "127.0.0.1:18092");
+    assert!(cfg.worker.low_priority);
+    assert!(cfg.worker.trim_heavy_caches_after_job);
+    assert_eq!(cfg.worker.max_queue, 8);
+    assert_eq!(cfg.worker.render_threads, 2);
+    assert_eq!(
+        cfg.local_watch.dir.as_deref(),
+        Some(watch_dir.to_string_lossy().as_ref())
+    );
+
+    let saved_url1 = std::fs::read_to_string(dir.join("dink-url.txt"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(saved_url1.starts_with("http://127.0.0.1:18092/v1/dink/"));
+
+    // Second run without --discord-webhook reuses the existing config & Dink URL verbatim.
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "quickstart",
+            "--setup-only",
+            "--config",
+            &cfg_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run e4d-render quickstart second time");
+    assert!(
+        out2.status.success(),
+        "quickstart run 2 failed: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains(&saved_url1),
+        "expected saved URL '{}' in stdout:\n{}",
+        saved_url1,
+        stdout2
+    );
+}
+
+#[test]
+fn embertide_clip_links_lookup_sanitizes_and_skips_expired() {
+    let dir = std::env::temp_dir().join(format!(
+        "e4d-links-test-{}",
+        e4d_render::queue::RenderJob::generate_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = TempDirGuard(dir.clone());
+
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    let links_json = json!({
+        "links": [
+            {
+                "name": "active-clip.e4d",
+                "title": "Inferno",
+                "seconds": 25.0,
+                "url": "https://embertide.gg/watch/?share=validTok&key=PRIVATE_SECRET#claim=secret",
+                "expires_at": future_ms,
+                "owner_key": "PRIVATE_SECRET"
+            },
+            {
+                "name": "expired-clip.e4d",
+                "title": "Old",
+                "seconds": 10.0,
+                "url": "https://embertide.gg/watch/?share=oldTok",
+                "expires_at": 1000
+            },
+            {
+                "name": "evil-clip.e4d",
+                "title": "Bad",
+                "seconds": 10.0,
+                "url": "https://evil.example/watch/?share=bad",
+                "expires_at": future_ms
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join("clip-links.json"),
+        serde_json::to_vec(&links_json).unwrap(),
+    )
+    .unwrap();
+
+    let active = lookup_embertide_share_url(&dir, "active-clip.e4d").unwrap();
+    assert_eq!(active, "https://embertide.gg/watch/?share=validTok");
+    assert!(!active.contains("PRIVATE_SECRET"));
+    assert!(!active.contains("claim="));
+
+    assert!(lookup_embertide_share_url(&dir, "expired-clip.e4d").is_none());
+    assert!(lookup_embertide_share_url(&dir, "evil-clip.e4d").is_none());
+    assert!(lookup_embertide_share_url(&dir, "missing.e4d").is_none());
+
+    assert_eq!(
+        sanitize_public_embertide_url("https://www.embertide.gg/watch/?share=abc"),
+        Some("https://www.embertide.gg/watch/?share=abc".into())
+    );
+    assert!(sanitize_public_embertide_url("http://embertide.gg/watch/?share=abc").is_none());
+}

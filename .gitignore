@@ -1,0 +1,13 @@
+/target
+/.e4d-cache
+/out
+/e4d-render-private
+*.mp4
+*.png
+*.gif
+*.wav
+*.e4d
+*.log
+.env
+.DS_Store
+Thumbs.db

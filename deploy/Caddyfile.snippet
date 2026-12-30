@@ -1,0 +1,33 @@
+# Add this domain block to /etc/caddy/Caddyfile (keep all existing domain blocks untouched).
+# Requires an A (and optional AAAA) DNS record pointing to your VPS IP.
+# Validate before reloading:
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+
+clips.example.com {
+    # Enforce upload ceiling at the reverse proxy before buffering reaches e4d-render.
+    request_body {
+        max_size 16MB
+    }
+
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        X-Frame-Options DENY
+    }
+
+    # Only expose health checks and the authenticated Dink webhook ingress endpoints.
+    @allowed path /healthz /readyz /v1/dink/* /v1/webhook/*
+    handle @allowed {
+        reverse_proxy 127.0.0.1:8092 {
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 15s
+            }
+        }
+    }
+
+    handle {
+        respond 404
+    }
+}

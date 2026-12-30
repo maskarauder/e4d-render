@@ -1,0 +1,874 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use e4d_render::config::{
+    generate_route_token, hash_token_hex, validate_discord_webhook_url, write_private_config,
+    LocalWatchConfig, RouteConfig, ServiceConfig,
+};
+use e4d_render::e4d::Recording;
+use e4d_render::platform::{
+    default_desktop_data_dir, default_runelite_clips_dir, discover_ffmpeg_binary,
+    ffmpeg_install_hint, write_private_text_file,
+};
+use e4d_render::scene::{CameraConfig, CameraMode};
+use e4d_render::worker::{check_cache_dir_writable, check_ffmpeg_available};
+use e4d_render::{render_e4d_to_mp4, resolve_resolution_preset, RenderOptions, TrimMode};
+
+#[derive(Parser)]
+#[command(
+    name = "e4d-render",
+    version,
+    about = "Headless OSRS .e4d 3D replay renderer and Dink Discord webhook relay"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCameraMode {
+    /// Follow the player's recorded osrs.camera (falls back to follow if absent)
+    Recorded,
+    /// Third-person camera tracking the player at a fixed yaw/pitch/distance
+    Follow,
+    /// Slowly orbiting cinematic camera around the player
+    Orbit,
+    /// High-angle isometric tactical view
+    Isometric,
+}
+
+impl From<CliCameraMode> for CameraMode {
+    fn from(m: CliCameraMode) -> Self {
+        match m {
+            CliCameraMode::Recorded => CameraMode::Recorded,
+            CliCameraMode::Follow => CameraMode::Follow,
+            CliCameraMode::Orbit => CameraMode::Orbit,
+            CliCameraMode::Isometric => CameraMode::Isometric,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliTrimMode {
+    /// Keep from --start up to --start + --duration
+    Start,
+    /// Keep the final --duration seconds of the clip (preserves deaths/drops at the end)
+    Tail,
+    /// Anchor around the recording's clip_at_s trigger timestamp
+    AroundTrigger,
+}
+
+impl From<CliTrimMode> for TrimMode {
+    fn from(m: CliTrimMode) -> Self {
+        match m {
+            CliTrimMode::Start => TrimMode::Start,
+            CliTrimMode::Tail => TrimMode::Tail,
+            CliTrimMode::AroundTrigger => TrimMode::AroundTrigger,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect an .e4d file's header, duration, terrain, actors, cameras, and clip metadata
+    Inspect {
+        /// Path to the .e4d file
+        input: PathBuf,
+    },
+    /// Render an .e4d file directly to an H.264 MP4 via OpenRS2 + software 3D rasterizer + FFmpeg
+    Render {
+        /// Path to the .e4d file
+        input: PathBuf,
+        /// Output MP4 path
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Directory for cached OpenRS2 groups
+        #[arg(long, default_value = ".e4d-cache")]
+        cache_dir: PathBuf,
+        /// Named resolution preset: fixed-raw (512x334), fixed (768x504), 540p (960x540), 720p (1280x720)
+        #[arg(long)]
+        res: Option<String>,
+        /// Output video width (must be even; overridden by --res if set)
+        #[arg(long, default_value_t = 960)]
+        width: usize,
+        /// Output video height (must be even; overridden by --res if set)
+        #[arg(long, default_value_t = 540)]
+        height: usize,
+        /// Output video frames per second
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Start time offset in seconds (used when --trim-mode start)
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+        /// Optional maximum clip duration in seconds
+        #[arg(long)]
+        duration: Option<f64>,
+        /// How to trim clips longer than --duration
+        #[arg(long, value_enum, default_value_t = CliTrimMode::Start)]
+        trim_mode: CliTrimMode,
+        /// Camera mode
+        #[arg(long, value_enum, default_value_t = CliCameraMode::Recorded)]
+        camera: CliCameraMode,
+        /// Yaw in degrees for follow/orbit camera modes
+        #[arg(long, default_value_t = 215.0)]
+        yaw: f32,
+        /// Pitch in degrees for follow/orbit camera modes
+        #[arg(long, default_value_t = 38.0)]
+        pitch: f32,
+        /// Distance in tiles for follow/orbit/isometric camera modes
+        #[arg(long, default_value_t = 13.0)]
+        distance: f32,
+        /// Orbit speed in degrees/sec for orbit mode
+        #[arg(long, default_value_t = 12.0)]
+        orbit_speed: f32,
+        /// x264 CRF quality (lower = sharper/larger; 23-26 is ideal for Discord <10 MB)
+        #[arg(long, default_value_t = 24)]
+        crf: u8,
+        /// x264 speed preset (ultrafast, superfast, veryfast, faster, fast, medium)
+        #[arg(long, default_value = "veryfast")]
+        preset: String,
+        /// Cap worker threads (useful on small VPS instances)
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Path to ffmpeg executable
+        #[arg(long, default_value = "ffmpeg")]
+        ffmpeg: String,
+        /// Hide HUD / OSRS widget overlays
+        #[arg(long)]
+        no_hud: bool,
+        /// Disable synthesized OSRS game sound effects
+        #[arg(long)]
+        no_audio: bool,
+        /// Exclude embedded `osrs.microphone` voice audio recorded in the .e4d file
+        #[arg(long)]
+        no_voice: bool,
+        /// Optional external voice/mic audio track (.ogg/.opus/.wav/.mp3/.m4a) to mix over game sounds
+        #[arg(long)]
+        voice: Option<PathBuf>,
+        /// Optional image (.png/.jpg/.webp) prepended as Frame 0 so Discord uses it as the video thumbnail
+        #[arg(long)]
+        thumbnail: Option<PathBuf>,
+        /// Override OpenRS2 cache ID instead of matching header revision
+        #[arg(long)]
+        cache_id: Option<u32>,
+        /// Also dump a single PNG frame at the given timestamp (seconds)
+        #[arg(long)]
+        dump_png: Option<PathBuf>,
+        /// Timestamp in seconds for --dump-png (defaults to clip trigger time or midpoint)
+        #[arg(long)]
+        dump_time: Option<f64>,
+    },
+    /// Initialize a new private service configuration with a freshly generated SHA-256 route token
+    Init {
+        /// Destination path for the private JSON config (refuses to overwrite existing files)
+        #[arg(long, default_value = "e4d-render-private/config.json")]
+        config: PathBuf,
+        /// Initial route identifier (e.g., clan-drops)
+        #[arg(long, default_value = "default")]
+        route_id: String,
+        /// Target Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)
+        #[arg(long)]
+        discord_webhook: String,
+        /// Public base URL (for printing the ready-to-paste Dink webhook URL)
+        #[arg(long, default_value = "https://clips.example.com")]
+        public_url: String,
+        /// Loopback listen address (intended for Caddy / reverse proxy)
+        #[arg(long, default_value = "127.0.0.1:8092")]
+        listen: String,
+        /// OpenRS2 disk cache directory
+        #[arg(long, default_value = "/var/lib/e4d-render/cache")]
+        cache_dir: String,
+        /// Allow loopback HTTP upstream URLs for local testing only
+        #[arg(long)]
+        allow_insecure_upstream: bool,
+    },
+    /// Add a new route with a freshly generated token to an existing service configuration
+    RouteAdd {
+        /// Path to existing private service config
+        #[arg(long)]
+        config: PathBuf,
+        /// Unique route identifier
+        #[arg(long)]
+        route_id: String,
+        /// Target Discord webhook URL
+        #[arg(long)]
+        discord_webhook: String,
+        /// Public base URL (for printing the ready-to-paste Dink webhook URL)
+        #[arg(long, default_value = "https://clips.example.com")]
+        public_url: String,
+    },
+    /// Validate configuration, route hashes, Discord allowlist, FFmpeg binary, and cache directory
+    Check {
+        /// Path to private service config
+        #[arg(long)]
+        config: PathBuf,
+        /// Optional override for cache directory check
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+    /// Run the HTTP Dink webhook relay and headless .e4d render worker pool
+    Serve {
+        /// Path to private service config
+        #[arg(long)]
+        config: PathBuf,
+        /// Optional override for listen address (e.g., 127.0.0.1:8092)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Optional override for OpenRS2 cache directory
+        #[arg(long)]
+        cache_dir: Option<String>,
+        /// Optional override for local RuneLite 3d-recorder clips directory to auto-pair with stock Dink webhooks
+        #[arg(long)]
+        watch_dir: Option<String>,
+        /// Emit JSON-formatted structured logs (recommended under systemd / cloud log collectors)
+        #[arg(long)]
+        json_logs: bool,
+    },
+    /// Zero-config local desktop setup & launcher for running alongside RuneLite (Windows & macOS)
+    Quickstart {
+        /// Optional path for the private local config (defaults to per-user app data dir)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Target Discord webhook URL (or set E4D_DISCORD_WEBHOOK; prompted interactively if omitted on first run)
+        #[arg(long)]
+        discord_webhook: Option<String>,
+        /// Localhost port to listen on (default: 8092; preserves saved port on subsequent runs)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override RuneLite 3d-recorder clips folder for automatic stock-Dink clip pairing
+        #[arg(long)]
+        watch_dir: Option<PathBuf>,
+        /// Disable local 3d-recorder folder auto-pairing
+        #[arg(long)]
+        no_watch: bool,
+        /// Seconds to wait for 3d-recorder to flush a clip after Dink fires (default: 10)
+        #[arg(long)]
+        watch_wait_secs: Option<u64>,
+        /// Optional path to ffmpeg executable (auto-detects bundled ffmpeg & Homebrew by default)
+        #[arg(long)]
+        ffmpeg: Option<String>,
+        /// CPU render threads per clip (default: 2 to keep RuneLite smooth)
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Regenerate a fresh local route token even if config already exists
+        #[arg(long)]
+        reset_token: bool,
+        /// Create/show configuration and Dink URL, then exit without starting the HTTP server
+        #[arg(long)]
+        setup_only: bool,
+        /// Allow loopback HTTP upstream URLs (local testing only)
+        #[arg(long)]
+        allow_insecure_upstream: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Commands::Inspect { input } => {
+            let rec = Recording::load(&input)?;
+            println!("File:       {}", input.display());
+            println!("Player:     {}", rec.player_name);
+            println!("Place:      {}", rec.place_id);
+            println!("Revision:   {}", rec.revision);
+            println!("Duration:   {:.2}s", rec.duration);
+            if let Some(ref title) = rec.clip_title {
+                println!(
+                    "Clip:       {} (reason={:?}, at={:?}s)",
+                    title, rec.clip_reason, rec.clip_at_s
+                );
+            }
+            let total_tiles: usize = rec.scenes.iter().map(|s| s.terrain.tiles.len()).sum();
+            let total_heights: usize = rec.scenes.iter().map(|s| s.terrain.heights.len()).sum();
+            let total_bridges: usize = rec.scenes.iter().map(|s| s.terrain.bridges.len()).sum();
+            let total_objects: usize = rec.scenes.iter().map(|s| s.objects.len()).sum();
+            let total_boats: usize = rec
+                .scenes
+                .iter()
+                .map(|s| s.boats.values().map(|v| v.len()).sum::<usize>())
+                .sum();
+            let total_actors: usize = rec.scenes.iter().map(|s| s.actors.len()).sum();
+            let total_projectiles: usize = rec.scenes.iter().map(|s| s.projectiles.len()).sum();
+            let total_graphics: usize = rec.scenes.iter().map(|s| s.graphics.len()).sum();
+            let total_ground_items: usize = rec.scenes.iter().map(|s| s.ground_items.len()).sum();
+            let total_hits: usize = rec.scenes.iter().map(|s| s.hits.len()).sum();
+            let voice_s: f64 = rec
+                .voice_chunks
+                .iter()
+                .map(|c| c.pcm.len() as f64 / e4d_render::e4d::VOICE_SAMPLE_RATE as f64)
+                .fold(0.0, |a, b| a + b);
+            println!(
+                "Scenes:     {} scene(s), {} ground tiles, {} height corners, {} bridges, {} boats, {} scenery tracks",
+                rec.scenes.len(),
+                total_tiles,
+                total_heights,
+                total_bridges,
+                total_boats,
+                total_objects
+            );
+            println!(
+                "Dynamic:    {} actors, {} appearances, {} cameras, {} projectiles, {} floor graphics, {} ground items, {} hitsplats",
+                total_actors,
+                rec.appearances.len(),
+                rec.cameras.len(),
+                total_projectiles,
+                total_graphics,
+                total_ground_items,
+                total_hits
+            );
+            println!(
+                "Audio/HUD:  {} sounds, {} voice chunks ({:.1}s), {} widget updates, {} clicks, {} boss HP, {} chat lines",
+                rec.sounds.len(),
+                rec.voice_chunks.len(),
+                voice_s,
+                rec.widget_events.len(),
+                rec.clicks.len(),
+                rec.boss_hp.len(),
+                rec.chatbox.len()
+            );
+        }
+        Commands::Render {
+            input,
+            output,
+            cache_dir,
+            res,
+            width,
+            height,
+            fps,
+            start,
+            duration,
+            trim_mode,
+            camera,
+            yaw,
+            pitch,
+            distance,
+            orbit_speed,
+            crf,
+            preset,
+            threads,
+            ffmpeg,
+            no_hud,
+            no_audio,
+            no_voice,
+            voice,
+            thumbnail,
+            cache_id,
+            dump_png,
+            dump_time,
+        } => {
+            let (final_w, final_h) = if let Some(ref name) = res {
+                resolve_resolution_preset(name).with_context(|| {
+                    format!(
+                        "unknown --res preset '{}' (expected: fixed-raw, fixed, 540p, 720p)",
+                        name
+                    )
+                })?
+            } else {
+                (width & !1, height & !1)
+            };
+
+            let dump_frame_png = if let Some(png_path) = dump_png {
+                let ts = match dump_time {
+                    Some(t) => t,
+                    None => {
+                        let rec = Recording::load(&input)?;
+                        rec.clip_at_s.unwrap_or(rec.duration * 0.5)
+                    }
+                };
+                Some((ts, png_path))
+            } else {
+                None
+            };
+
+            let opts = RenderOptions {
+                width: final_w,
+                height: final_h,
+                fps,
+                start_s: start,
+                max_duration_s: duration,
+                trim_mode: trim_mode.into(),
+                camera: CameraConfig {
+                    mode: camera.into(),
+                    yaw_deg: yaw,
+                    pitch_deg: pitch,
+                    distance_tiles: distance,
+                    fov_deg: 50.0,
+                    orbit_deg_per_sec: orbit_speed,
+                },
+                crf,
+                preset,
+                threads,
+                ffmpeg_bin: discover_ffmpeg_binary(&ffmpeg),
+                show_hud: !no_hud,
+                enable_audio: !no_audio,
+                include_voice: !no_voice,
+                voice_audio: voice,
+                thumbnail_image: thumbnail,
+                cache_id_override: cache_id,
+                dump_frame_png,
+                deadline: None,
+                low_priority: false,
+            };
+
+            let report = render_e4d_to_mp4(&input, &output, &cache_dir, &opts)?;
+            let eff_fps =
+                report.frames_rendered as f64 / report.render_encode_time.as_secs_f64().max(1e-6);
+            let rt_ratio =
+                report.clip_duration_s / report.render_encode_time.as_secs_f64().max(1e-6);
+            let mb = report.output_bytes as f64 / (1024.0 * 1024.0);
+
+            println!("Rendered:   {}", output.display());
+            println!(
+                "OpenRS2:    cache #{} (rev {}), fetched {} groups ({:.1} KB)",
+                report.cache_id,
+                report.cache_revision,
+                report.net_requests,
+                report.net_bytes as f64 / 1024.0
+            );
+            println!(
+                "Frames:     {} frames ({:.2}s @ {} fps, {}x{})",
+                report.frames_rendered, report.clip_duration_s, fps, opts.width, opts.height
+            );
+            println!(
+                "Timings:    parse={:.0}ms  cache={:.0}ms  scene={:.0}ms  render+encode={:.2}s  total={:.2}s",
+                report.parse_time.as_secs_f64() * 1000.0,
+                report.cache_time.as_secs_f64() * 1000.0,
+                report.build_time.as_secs_f64() * 1000.0,
+                report.render_encode_time.as_secs_f64(),
+                report.total_time.as_secs_f64(),
+            );
+            println!(
+                "Throughput: {:.1} render fps ({:.2}x real-time)",
+                eff_fps, rt_ratio
+            );
+            println!(
+                "Output:     {:.2} MB ({})",
+                mb,
+                if report.output_bytes <= 10 * 1024 * 1024 {
+                    "fits Discord 10 MB webhook limit"
+                } else {
+                    "EXCEEDS Discord 10 MB limit - increase --crf or lower resolution"
+                }
+            );
+        }
+        Commands::Init {
+            config,
+            route_id,
+            discord_webhook,
+            public_url,
+            listen,
+            cache_dir,
+            allow_insecure_upstream,
+        } => {
+            validate_discord_webhook_url(&discord_webhook, allow_insecure_upstream)?;
+            let raw_token = generate_route_token();
+            let token_sha256 = hash_token_hex(&raw_token);
+
+            let mut cfg = ServiceConfig::default();
+            cfg.listen = listen;
+            cfg.cache_dir = cache_dir;
+            cfg.allow_insecure_upstream = allow_insecure_upstream;
+            cfg.routes.push(RouteConfig {
+                id: route_id.clone(),
+                token_sha256,
+                discord_webhook_url: discord_webhook,
+                render: None,
+            });
+
+            write_private_config(&config, &cfg, false)?;
+            let base = public_url.trim_end_matches('/');
+            println!("Created private configuration at {}", config.display());
+            println!("Route ID:   {}", route_id);
+            println!("Dink URL:   {}/v1/dink/{}", base, raw_token);
+            println!(
+                "Note:       Only the SHA-256 hash is stored in config.json. Save the Dink URL above now."
+            );
+        }
+        Commands::RouteAdd {
+            config,
+            route_id,
+            discord_webhook,
+            public_url,
+        } => {
+            let mut cfg = ServiceConfig::load(&config)?;
+            if cfg.routes.iter().any(|r| r.id == route_id) {
+                bail!("route '{}' already exists in {}", route_id, config.display());
+            }
+            validate_discord_webhook_url(&discord_webhook, cfg.allow_insecure_upstream)?;
+            let raw_token = generate_route_token();
+            let token_sha256 = hash_token_hex(&raw_token);
+            cfg.routes.push(RouteConfig {
+                id: route_id.clone(),
+                token_sha256,
+                discord_webhook_url: discord_webhook,
+                render: None,
+            });
+            write_private_config(&config, &cfg, true)?;
+            let base = public_url.trim_end_matches('/');
+            println!("Added route '{}' to {}", route_id, config.display());
+            println!("Dink URL:   {}/v1/dink/{}", base, raw_token);
+            println!(
+                "Note:       Restart e4d-render to load the new route. Save the Dink URL above now."
+            );
+        }
+        Commands::Check { config, cache_dir } => {
+            let mut cfg = ServiceConfig::load(&config)?;
+            if let Some(dir) = cache_dir {
+                cfg.cache_dir = dir.to_string_lossy().to_string();
+            }
+            cfg.ffmpeg_bin = discover_ffmpeg_binary(&cfg.ffmpeg_bin);
+            let ffmpeg_ver = check_ffmpeg_available(&cfg.ffmpeg_bin)
+                .with_context(|| format!("FFmpeg not found. {}", ffmpeg_install_hint()))?;
+            check_cache_dir_writable(std::path::Path::new(&cfg.cache_dir))?;
+            println!(
+                "Configuration valid: {} route(s), listen={}, default={}x{}@{}fps ({:?}), concurrency={}, threads={}, low_priority={}.",
+                cfg.routes.len(),
+                cfg.listen,
+                cfg.defaults.width,
+                cfg.defaults.height,
+                cfg.defaults.fps,
+                cfg.defaults.trim_mode,
+                cfg.worker.concurrency,
+                cfg.worker.render_threads,
+                cfg.worker.low_priority,
+            );
+            println!("FFmpeg OK:  {}", ffmpeg_ver);
+            println!("Cache dir:  {} (writable)", cfg.cache_dir);
+            if let Some(ref wdir) = cfg.local_watch.dir {
+                println!(
+                    "Watch dir:  {} (wait={}s, clips_only={})",
+                    wdir, cfg.local_watch.wait_secs, cfg.local_watch.clips_only
+                );
+            }
+        }
+        Commands::Serve {
+            config,
+            listen,
+            cache_dir,
+            watch_dir,
+            json_logs,
+        } => {
+            init_tracing(json_logs);
+            let mut cfg = ServiceConfig::load(&config)?;
+            if let Some(l) = listen {
+                cfg.listen = l;
+            }
+            if let Some(c) = cache_dir {
+                cfg.cache_dir = c;
+            }
+            if let Some(w) = watch_dir {
+                cfg.local_watch.dir = if w.trim().is_empty() { None } else { Some(w) };
+            }
+            cfg.ffmpeg_bin = discover_ffmpeg_binary(&cfg.ffmpeg_bin);
+            check_ffmpeg_available(&cfg.ffmpeg_bin)
+                .with_context(|| format!("FFmpeg not found. {}", ffmpeg_install_hint()))?;
+            check_cache_dir_writable(std::path::Path::new(&cfg.cache_dir))?;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("building Tokio runtime")?;
+            rt.block_on(e4d_render::server::run_server(cfg))?;
+        }
+        Commands::Quickstart {
+            config,
+            discord_webhook,
+            port,
+            watch_dir,
+            no_watch,
+            watch_wait_secs,
+            ffmpeg,
+            threads,
+            reset_token,
+            setup_only,
+            allow_insecure_upstream,
+        } => {
+            run_quickstart(
+                config,
+                discord_webhook,
+                port,
+                watch_dir,
+                no_watch,
+                watch_wait_secs,
+                ffmpeg,
+                threads,
+                reset_token,
+                setup_only,
+                allow_insecure_upstream,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_quickstart(
+    config_opt: Option<PathBuf>,
+    discord_webhook_opt: Option<String>,
+    port_opt: Option<u16>,
+    watch_dir_opt: Option<PathBuf>,
+    no_watch: bool,
+    watch_wait_secs_opt: Option<u64>,
+    ffmpeg_opt: Option<String>,
+    threads_opt: Option<usize>,
+    reset_token: bool,
+    setup_only: bool,
+    allow_insecure_upstream: bool,
+) -> Result<()> {
+    let config_path = config_opt.unwrap_or_else(|| default_desktop_data_dir().join("config.json"));
+    let data_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_desktop_data_dir);
+    let url_file = data_dir.join("dink-url.txt");
+
+    let env_webhook = std::env::var("E4D_DISCORD_WEBHOOK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let supplied_webhook = discord_webhook_opt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(env_webhook);
+
+    let (mut cfg, dink_url) = if config_path.exists() {
+        let mut cfg = ServiceConfig::load(&config_path)?;
+        let mut dirty = false;
+
+        if let Some(p) = port_opt {
+            cfg.listen = format!("127.0.0.1:{}", p);
+            dirty = true;
+        }
+        if let Some(ref f) = ffmpeg_opt {
+            cfg.ffmpeg_bin = f.clone();
+            dirty = true;
+        }
+        if let Some(t) = threads_opt {
+            cfg.worker.render_threads = t.clamp(1, 16);
+            dirty = true;
+        }
+        if no_watch {
+            if cfg.local_watch.dir.is_some() {
+                cfg.local_watch.dir = None;
+                dirty = true;
+            }
+        } else if let Some(ref wdir) = watch_dir_opt {
+            cfg.local_watch.dir = Some(wdir.to_string_lossy().to_string());
+            dirty = true;
+        }
+        if let Some(wsecs) = watch_wait_secs_opt {
+            cfg.local_watch.wait_secs = wsecs.min(60);
+            dirty = true;
+        }
+        if allow_insecure_upstream && !cfg.allow_insecure_upstream {
+            cfg.allow_insecure_upstream = true;
+            dirty = true;
+        }
+        if let Some(wh) = supplied_webhook {
+            validate_discord_webhook_url(&wh, cfg.allow_insecure_upstream)?;
+            if let Some(route) = cfg.routes.first_mut() {
+                route.discord_webhook_url = wh;
+                dirty = true;
+            }
+        }
+
+        let dink_url = if reset_token {
+            let raw_token = generate_route_token();
+            let hash = hash_token_hex(&raw_token);
+            if let Some(route) = cfg.routes.first_mut() {
+                route.token_sha256 = hash;
+                dirty = true;
+            }
+            let url = format!("http://{}/v1/dink/{}", cfg.listen, raw_token);
+            write_private_text_file(&url_file, &format!("{}\n", url))?;
+            Some(url)
+        } else {
+            let saved = std::fs::read_to_string(&url_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            // Keep displayed port in sync if user changed --port on an existing config.
+            saved.map(|u| {
+                if let Some((_, tok)) = u.rsplit_once("/v1/dink/") {
+                    let updated = format!("http://{}/v1/dink/{}", cfg.listen, tok);
+                    if updated != u {
+                        let _ = write_private_text_file(&url_file, &format!("{}\n", updated));
+                    }
+                    updated
+                } else {
+                    u
+                }
+            })
+        };
+
+        if dirty {
+            write_private_config(&config_path, &cfg, true)?;
+        }
+        (cfg, dink_url)
+    } else {
+        println!("First-time setup for local e4d-render (no external server required).");
+        let webhook = match supplied_webhook {
+            Some(wh) => {
+                validate_discord_webhook_url(&wh, allow_insecure_upstream)?;
+                wh
+            }
+            None => prompt_for_discord_webhook(allow_insecure_upstream)?,
+        };
+
+        let raw_token = generate_route_token();
+        let token_sha256 = hash_token_hex(&raw_token);
+        let listen = format!("127.0.0.1:{}", port_opt.unwrap_or(8092));
+        let default_watch = if no_watch {
+            None
+        } else {
+            watch_dir_opt
+                .or_else(default_runelite_clips_dir)
+                .map(|p| p.to_string_lossy().to_string())
+        };
+
+        let mut cfg = ServiceConfig::default();
+        cfg.listen = listen.clone();
+        cfg.cache_dir = data_dir.join("cache").to_string_lossy().to_string();
+        cfg.cache_max_bytes = 1024 * 1024 * 1024; // 1 GiB desktop disk cache cap
+        cfg.ffmpeg_bin = ffmpeg_opt.unwrap_or_else(|| "ffmpeg".into());
+        cfg.worker.concurrency = 1;
+        cfg.worker.max_queue = 8;
+        cfg.worker.render_threads = threads_opt.unwrap_or(2).clamp(1, 16);
+        cfg.worker.low_priority = true;
+        cfg.worker.trim_heavy_caches_after_job = true;
+        cfg.local_watch = LocalWatchConfig {
+            dir: default_watch,
+            wait_secs: watch_wait_secs_opt.unwrap_or(10).min(60),
+            lookback_secs: 12,
+            clips_only: true,
+        };
+        cfg.allow_insecure_upstream = allow_insecure_upstream;
+        cfg.routes.push(RouteConfig {
+            id: "local-runelite".into(),
+            token_sha256,
+            discord_webhook_url: webhook,
+            render: None,
+        });
+
+        write_private_config(&config_path, &cfg, false)?;
+        let url = format!("http://{}/v1/dink/{}", listen, raw_token);
+        write_private_text_file(&url_file, &format!("{}\n", url))?;
+        (cfg, Some(url))
+    };
+
+    cfg.ffmpeg_bin = discover_ffmpeg_binary(&cfg.ffmpeg_bin);
+    let ffmpeg_ver = check_ffmpeg_available(&cfg.ffmpeg_bin)
+        .with_context(|| format!("FFmpeg not found. {}", ffmpeg_install_hint()))?;
+    check_cache_dir_writable(Path::new(&cfg.cache_dir))?;
+
+    println!("============================================================");
+    println!("  e4d-render — Local RuneLite / Dink Webhook Relay");
+    println!("============================================================");
+    println!("  Config:     {}", config_path.display());
+    println!("  Cache dir:  {}", cfg.cache_dir);
+    println!("  FFmpeg:     {} ({})", cfg.ffmpeg_bin, ffmpeg_ver);
+    println!(
+        "  Safety:     {} | {} render threads | idle RAM cache trim={}",
+        if cfg.worker.low_priority {
+            "low CPU priority"
+        } else {
+            "normal CPU priority"
+        },
+        cfg.worker.render_threads,
+        cfg.worker.trim_heavy_caches_after_job
+    );
+    match cfg.local_watch.dir.as_deref() {
+        Some(dir) => {
+            let status = if Path::new(dir).is_dir() {
+                "active"
+            } else {
+                "waiting for 3d-recorder to create folder"
+            };
+            println!(
+                "  Clip watch: {} ({}, wait={}s)",
+                dir, status, cfg.local_watch.wait_secs
+            );
+        }
+        None => {
+            println!("  Clip watch: disabled (only direct .e4d uploads will render)");
+        }
+    }
+    println!(
+        "  3D replay:  attach_e4d={} | embertide_link={} (reads clip-links.json)",
+        cfg.defaults.attach_e4d, cfg.defaults.include_embertide_link
+    );
+    println!();
+    if let Some(ref url) = dink_url {
+        println!("  Paste this URL into RuneLite -> Dink -> Primary Webhook URLs:");
+        println!();
+        println!("    {}", url);
+        println!();
+        println!("  Tips:");
+        println!("    - Enable 'Share every clip' in RuneLite's 3D Recorder plugin for");
+        println!("      1-click 'Watch in 3D on Embertide' links inside every Discord embed.");
+        println!("    - Append ?watch=0 on Dink overrides (Bank Value / Metadata) for");
+        println!("      instant forwarding without waiting for a 3D clip.");
+    } else {
+        println!(
+            "  Dink URL not found in {}. Run with --reset-token to generate a new URL.",
+            url_file.display()
+        );
+    }
+    println!("============================================================");
+
+    if setup_only {
+        return Ok(());
+    }
+
+    init_tracing(false);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")?;
+    rt.block_on(e4d_render::server::run_server(cfg))
+}
+
+fn prompt_for_discord_webhook(allow_insecure_upstream: bool) -> Result<String> {
+    println!();
+    println!("Enter your Discord webhook URL (e.g. https://discord.com/api/webhooks/ID/TOKEN):");
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        print!("> ");
+        io::stdout().flush()?;
+        line.clear();
+        let n = stdin.read_line(&mut line)?;
+        if n == 0 {
+            bail!(
+                "no Discord webhook URL provided on stdin; pass --discord-webhook <url> or set E4D_DISCORD_WEBHOOK"
+            );
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match validate_discord_webhook_url(trimmed, allow_insecure_upstream) {
+            Ok(()) => return Ok(trimmed.to_string()),
+            Err(err) => {
+                println!("Invalid Discord webhook URL: {}", err);
+                println!("Expected format: https://discord.com/api/webhooks/<id>/<token>");
+            }
+        }
+    }
+}
+
+fn init_tracing(json_logs: bool) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if json_logs {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
