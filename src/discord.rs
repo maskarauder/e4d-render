@@ -37,26 +37,19 @@ impl DiscordClient {
         })
     }
 
-    /// Post a Dink payload upgraded with a rendered MP4 attachment, optional `.e4d` source replay,
-    /// optional Embertide 3D web-viewer link, and optional original PNG screenshot.
-    #[allow(clippy::too_many_arguments)]
+    /// Post a Dink payload upgraded with a rendered MP4 attachment, optional Embertide 3D
+    /// web-viewer link, and optional original PNG screenshot.
     pub async fn post_video(
         &self,
         webhook_url: &str,
         thread_id: Option<&str>,
         payload_json: Option<&str>,
         mp4: AttachmentFile,
-        e4d_file: Option<AttachmentFile>,
         kept_screenshot: Option<AttachmentFile>,
         embertide_url: Option<&str>,
     ) -> Result<()> {
         let target_url = append_thread_id(webhook_url, thread_id);
-        let prepared = prepare_video_payload(
-            payload_json,
-            kept_screenshot.is_some(),
-            embertide_url,
-            e4d_file.as_ref().map(|f| f.filename.as_str()),
-        );
+        let prepared = prepare_video_payload(payload_json, kept_screenshot.is_some(), embertide_url);
         let payload_str = serde_json::to_string(&prepared)?;
 
         self.send_with_retry(&target_url, || {
@@ -66,19 +59,11 @@ impl DiscordClient {
             let mut form = Form::new()
                 .text("payload_json", payload_str.clone())
                 .part("files[0]", video_part);
-            let mut idx = 1usize;
-            if let Some(ref e4d) = e4d_file {
-                let e4d_part = Part::bytes(e4d.bytes.clone())
-                    .file_name(e4d.filename.clone())
-                    .mime_str(&e4d.content_type)?;
-                form = form.part(format!("files[{}]", idx), e4d_part);
-                idx += 1;
-            }
             if let Some(ref img) = kept_screenshot {
                 let img_part = Part::bytes(img.bytes.clone())
                     .file_name(img.filename.clone())
                     .mime_str(&img.content_type)?;
-                form = form.part(format!("files[{}]", idx), img_part);
+                form = form.part("files[1]", img_part);
             }
             Ok(PostBody::Multipart(form))
         })
@@ -213,13 +198,10 @@ pub fn strip_internal_fields(payload_json: Option<&str>) -> Value {
 ///   Dink's PNG is used as Frame 0 of the MP4 rather than a separate attachment.
 /// - When `embertide_url` is present, links the embed title (if unset) and adds a clickable
 ///   `[Watch in 3D on Embertide]` field.
-/// - When `attached_e4d_filename` is present without an Embertide share link, adds a compact link
-///   pointing to `https://embertide.gg/watch/` so Discord viewers can drag-and-drop the `.e4d`.
 pub fn prepare_video_payload(
     payload_json: Option<&str>,
     keep_screenshot: bool,
     embertide_url: Option<&str>,
-    attached_e4d_filename: Option<&str>,
 ) -> Value {
     let mut val = strip_internal_fields(payload_json);
     if !keep_screenshot {
@@ -240,18 +222,7 @@ pub fn prepare_video_payload(
         }
     }
 
-    let link_value = match (embertide_url, attached_e4d_filename) {
-        (Some(url), Some(_)) => Some(format!(
-            "[Watch in 3D on Embertide]({}) • `.e4d` attached below",
-            url
-        )),
-        (Some(url), None) => Some(format!("[Watch in 3D on Embertide]({})", url)),
-        (None, Some(_)) => Some(
-            "Download `.e4d` below & drop on [embertide.gg/watch](https://embertide.gg/watch/)"
-                .to_string(),
-        ),
-        (None, None) => None,
-    };
+    let link_value = embertide_url.map(|url| format!("[Watch in 3D on Embertide]({})", url));
 
     if let Some(field_val) = link_value {
         let mut injected_into_embed = false;
@@ -318,40 +289,6 @@ pub fn append_thread_id(base_webhook_url: &str, thread_id: Option<&str>) -> Stri
 /// Sanitize an outgoing MP4 filename based on the recording's clip title or player name.
 pub fn build_mp4_filename(player_name: &str, clip_reason: Option<&str>) -> String {
     format!("{}.mp4", build_clip_stem(player_name, clip_reason))
-}
-
-/// Sanitize an outgoing `.e4d` filename (preserving the original `.e4d` basename if safe,
-/// otherwise deriving `<player>_<reason>.e4d`).
-pub fn build_e4d_filename(
-    original_filename: Option<&str>,
-    player_name: &str,
-    clip_reason: Option<&str>,
-) -> String {
-    if let Some(orig) = original_filename {
-        let base = std::path::Path::new(orig)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .trim();
-        let lower = base.to_ascii_lowercase();
-        if (lower.ends_with(".e4d") || lower.ends_with(".embertide")) && !base.is_empty() {
-            let safe: String = base
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .take(96)
-                .collect();
-            if !safe.is_empty() && !safe.starts_with('.') {
-                return safe;
-            }
-        }
-    }
-    format!("{}.e4d", build_clip_stem(player_name, clip_reason))
 }
 
 fn build_clip_stem(player_name: &str, clip_reason: Option<&str>) -> String {

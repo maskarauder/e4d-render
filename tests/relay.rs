@@ -19,7 +19,7 @@ use e4d_render::config::{
     LocalWatchConfig, RequestRenderOverrides, RouteConfig, ServiceConfig,
 };
 use e4d_render::discord::{
-    append_thread_id, build_e4d_filename, build_mp4_filename, prepare_video_payload, DiscordClient,
+    append_thread_id, build_mp4_filename, prepare_video_payload, DiscordClient,
 };
 use e4d_render::e4d::Recording;
 use e4d_render::local_watch::{
@@ -82,23 +82,24 @@ fn prepare_video_payload_replaces_attachment_image_and_strips_internal_keys() {
     let raw = serde_json::to_string(&dink).unwrap();
 
     // Default (keep_screenshot = false): strips attachment:// image + e4d_render, preserves thumbnail & fields
-    let out = prepare_video_payload(Some(&raw), false, None, None);
+    let out = prepare_video_payload(Some(&raw), false, None);
     assert!(out.get("e4d_render").is_none());
     let emb = &out["embeds"][0];
     assert!(emb.get("image").is_none());
+    assert!(emb.get("url").is_none());
+    assert_eq!(emb["fields"].as_array().unwrap().len(), 1);
     assert_eq!(emb["thumbnail"]["url"], "https://oldschool.runescape.wiki/images/Bones.png");
     assert_eq!(emb["fields"][0]["value"], "The Inferno");
 
     // keep_screenshot = true: keeps embed image intact
-    let kept = prepare_video_payload(Some(&raw), true, None, None);
+    let kept = prepare_video_payload(Some(&raw), true, None);
     assert_eq!(kept["embeds"][0]["image"]["url"], "attachment://death_maskarauder.png");
 
-    // Embertide share URL + .e4d attachment: links embed title and adds 3D Replay field
+    // Embertide share URL: links embed title and adds 3D Replay field (never mentions .e4d attachment)
     let linked = prepare_video_payload(
         Some(&raw),
         false,
         Some("https://embertide.gg/watch/?share=tok123"),
-        Some("clip.e4d"),
     );
     assert_eq!(
         linked["embeds"][0]["url"],
@@ -109,17 +110,7 @@ fn prepare_video_payload_replaces_attachment_image_and_strips_internal_keys() {
     assert_eq!(fields[1]["name"], "3D Replay");
     let field_val = fields[1]["value"].as_str().unwrap();
     assert!(field_val.contains("https://embertide.gg/watch/?share=tok123"));
-    assert!(field_val.contains(".e4d"));
-
-    // Attached .e4d without Embertide share link: adds drag-and-drop link to embertide.gg/watch/
-    let e4d_only = prepare_video_payload(Some(&raw), false, None, Some("clip.e4d"));
-    assert!(e4d_only["embeds"][0].get("url").is_none());
-    let f_e4d = e4d_only["embeds"][0]["fields"].as_array().unwrap();
-    assert_eq!(f_e4d[1]["name"], "3D Replay");
-    assert!(f_e4d[1]["value"]
-        .as_str()
-        .unwrap()
-        .contains("https://embertide.gg/watch/"));
+    assert!(!field_val.contains(".e4d"));
 }
 
 #[test]
@@ -134,18 +125,6 @@ fn thread_id_and_filename_helpers() {
     assert_eq!(
         build_mp4_filename("Maskarauder", Some("death")),
         "Maskarauder_death.mp4"
-    );
-    assert_eq!(
-        build_e4d_filename(
-            Some("osrs-20261108-2340-maskarauder-clip-death-abc.e4d"),
-            "Maskarauder",
-            Some("death")
-        ),
-        "osrs-20261108-2340-maskarauder-clip-death-abc.e4d"
-    );
-    assert_eq!(
-        build_e4d_filename(None, "Maskarauder", Some("death")),
-        "Maskarauder_death.e4d"
     );
     assert_eq!(resolve_resolution_preset("fixed"), Some((768, 504)));
     assert_eq!(resolve_resolution_preset("fixed-raw"), Some((512, 334)));
@@ -433,23 +412,18 @@ async fn end_to_end_webhook_relay_passthrough_fallback_and_real_render() {
         wait_for_posts(&received, 3, Duration::from_secs(30)).await;
         let posts = received.lock().await;
         let post3 = &posts[2];
-        assert_eq!(post3.files.len(), 2, "expected MP4 + attached .e4d");
+        assert_eq!(post3.files.len(), 1, "expected MP4 only (never attach raw .e4d)");
         let (field, fname, ct, mp4_bytes) = &post3.files[0];
         assert_eq!(field, "files[0]");
         assert!(fname.ends_with(".mp4"), "expected .mp4 filename, got {}", fname);
         assert_eq!(ct, "video/mp4");
         assert!(mp4_bytes.len() > 2000, "MP4 too small: {} bytes", mp4_bytes.len());
         assert_eq!(&mp4_bytes[4..8], b"ftyp", "missing ISO BMFF ftyp header");
-        let (field2, fname2, _, e4d_out) = &post3.files[1];
-        assert_eq!(field2, "files[1]");
-        assert_eq!(fname2, "clip.e4d");
-        assert!(e4d_out.len() > 100);
-        // Embed image attachment:// should have been stripped, while title/description + 3D Replay hint stay intact
+        // Embed image attachment:// should have been stripped, while title/description stay intact
         let pjson = post3.payload_json.as_ref().unwrap();
         assert!(pjson.get("e4d_render").is_none());
         assert!(pjson["embeds"][0].get("image").is_none());
         assert_eq!(pjson["embeds"][0]["title"], "Death");
-        assert_eq!(pjson["embeds"][0]["fields"][0]["name"], "3D Replay");
     }
 
     // Exercise RequestRenderOverrides clamping directly too
@@ -694,9 +668,8 @@ async fn local_watch_auto_pairs_delayed_clip_and_falls_back_when_none() {
     wait_for_posts(&received, 1, Duration::from_secs(30)).await;
     {
         let posts = received.lock().await;
-        // When an Embertide 3D share link is present in clip-links.json, the redundant `.e4d`
-        // file attachment is dropped so Discord shows only the MP4 + clean Embertide link.
-        assert_eq!(posts[0].files.len(), 1, "expected MP4 only when Embertide link is present");
+        // Only the MP4 is attached; the 3D replay is linked cleanly via Embertide.
+        assert_eq!(posts[0].files.len(), 1, "expected MP4 only");
         assert_eq!(posts[0].files[0].2, "video/mp4");
         assert!(posts[0].files[0].1.ends_with(".mp4"));
         assert_eq!(&posts[0].files[0].3[4..8], b"ftyp");

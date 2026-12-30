@@ -797,8 +797,8 @@ fn run_quickstart(
         }
     }
     println!(
-        "  3D replay:  attach_e4d={} | embertide_link={} (reads clip-links.json)",
-        cfg.defaults.attach_e4d, cfg.defaults.include_embertide_link
+        "  3D replay:  embertide_link={} (reads clip-links.json)",
+        cfg.defaults.include_embertide_link
     );
     println!();
     if let Some(ref url) = dink_url {

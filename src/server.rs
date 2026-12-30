@@ -49,7 +49,6 @@ pub struct WebhookQuery {
     pub mic: Option<String>,
     pub thumbnail: Option<String>,
     pub embertide_link: Option<String>,
-    pub attach_e4d: Option<String>,
     /// Set `?watch=0` on a local relay URL to bypass local `3d-recorder` clip auto-pairing.
     pub watch: Option<String>,
 }
@@ -65,7 +64,6 @@ impl WebhookQuery {
             .and_then(parse_bool_flag);
         let thumbnail_from_screenshot = self.thumbnail.as_deref().and_then(parse_bool_flag);
         let include_embertide_link = self.embertide_link.as_deref().and_then(parse_bool_flag);
-        let attach_e4d = self.attach_e4d.as_deref().and_then(parse_bool_flag);
         RequestRenderOverrides {
             resolution: self.res.clone().or_else(|| self.resolution.clone()),
             width: self.width,
@@ -83,7 +81,6 @@ impl WebhookQuery {
             include_voice,
             thumbnail_from_screenshot,
             include_embertide_link,
-            attach_e4d,
         }
     }
 }
@@ -121,7 +118,6 @@ fn merge_overrides(
         include_embertide_link: overlay
             .include_embertide_link
             .or(base.include_embertide_link),
-        attach_e4d: overlay.attach_e4d.or(base.attach_e4d),
     }
 }
 

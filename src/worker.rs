@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 use crate::cache::openrs2::OpenRs2Cache;
 use crate::cache::AssetStore;
 use crate::config::{EffectiveJobSettings, RouteConfig, ServiceConfig};
-use crate::discord::{build_e4d_filename, build_mp4_filename, AttachmentFile, DiscordClient};
+use crate::discord::{build_mp4_filename, AttachmentFile, DiscordClient};
 use crate::e4d::Recording;
 use crate::local_watch::wait_for_embertide_share_url;
 use crate::queue::{JobQueueReceiver, RenderJob};
@@ -202,7 +202,6 @@ impl WorkerPool {
 struct RenderedVideo {
     mp4_bytes: Vec<u8>,
     filename: String,
-    e4d_filename: String,
     frames: usize,
     clip_duration_s: f64,
     total_ms: u128,
@@ -218,7 +217,6 @@ async fn process_render_job(
     discord: &Arc<DiscordClient>,
 ) -> Result<()> {
     let e4d_bytes = job.e4d_bytes.clone();
-    let job_e4d_filename = job.e4d_filename.clone();
     let voice_audio = job.voice_audio.clone();
     let screenshot_for_thumb = if settings.thumbnail_from_screenshot {
         job.screenshot.clone()
@@ -351,16 +349,10 @@ async fn process_render_job(
         let mp4_bytes = std::fs::read(&final_path)
             .with_context(|| format!("reading rendered MP4 {}", final_path.display()))?;
         let filename = build_mp4_filename(&rec.player_name, rec.clip_reason.as_deref());
-        let e4d_filename = build_e4d_filename(
-            job_e4d_filename.as_deref(),
-            &rec.player_name,
-            rec.clip_reason.as_deref(),
-        );
 
         Ok(RenderedVideo {
             mp4_bytes,
             filename,
-            e4d_filename,
             frames: final_frames,
             clip_duration_s: final_dur,
             total_ms: t_start.elapsed().as_millis(),
@@ -395,38 +387,11 @@ async fn process_render_job(
         None
     };
 
-    // Optionally attach the source `.e4d` alongside the MP4 ONLY when no Embertide 3D web link
-    // is already present (keeps Discord messages clean when "Share every clip" is on, while still
-    // providing a downloadable `.e4d` fallback otherwise). Guard against exceeding Discord's
-    // total attachment size ceiling.
-    let e4d_attachment = if settings.attach_e4d && embertide_url.is_none() {
-        let combined = mp4_size.saturating_add(job.e4d_bytes.len());
-        if combined as u64 <= cfg.worker.max_discord_bytes {
-            Some(AttachmentFile {
-                filename: rendered.e4d_filename,
-                content_type: "application/octet-stream".to_string(),
-                bytes: job.e4d_bytes.clone(),
-            })
-        } else {
-            warn!(
-                job_id = %job.job_id,
-                mp4_bytes = mp4_size,
-                e4d_bytes = job.e4d_bytes.len(),
-                limit = cfg.worker.max_discord_bytes,
-                "skipping .e4d attachment so combined upload stays within Discord size limit"
-            );
-            None
-        }
-    } else {
-        None
-    };
-
     let kept_img = if settings.keep_screenshot {
         job.screenshot.clone()
     } else {
         None
     };
-    let attached_e4d = e4d_attachment.is_some();
 
     discord
         .post_video(
@@ -434,7 +399,6 @@ async fn process_render_job(
             job.thread_id.as_deref(),
             job.payload_json.as_deref(),
             mp4_attachment,
-            e4d_attachment,
             kept_img,
             embertide_url.as_deref(),
         )
@@ -447,7 +411,6 @@ async fn process_render_job(
         frames = rendered.frames,
         clip_duration_s = rendered.clip_duration_s,
         mp4_bytes = mp4_size,
-        attached_e4d,
         embertide_link = embertide_url.is_some(),
         total_ms = rendered.total_ms,
         reencoded = rendered.reencoded,

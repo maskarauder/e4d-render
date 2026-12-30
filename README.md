@@ -55,7 +55,7 @@ On first launch, `quickstart` will:
 1. **Dink → Primary Webhook URLs:** Paste your `http://127.0.0.1:8092/v1/dink/<your-route-token>` URL.
    - *Tip:* For Dink event types that never save a 3D clip (e.g., Bank Value or Metadata overrides), append `?watch=0` so they forward to Discord immediately without waiting for the clip flush window.
 2. **3D Replay Recorder:** Enable your desired **Auto-clip** triggers (Level Up, Death, Loot, etc.).
-   - *Optional 3D link:* Enable **"Share every clip"** in `3D Replay Recorder`. When enabled, `e4d-render` reads `clip-links.json` (never exposing `owner_key`) and adds a 1-click **Watch in 3D on Embertide** link to the Discord embed while omitting the redundant `.e4d` file attachment. If no Embertide link is found, `e4d-render` attaches the `.e4d` file alongside the `.mp4` (when under Discord's 9.5 MiB soft cap).
+   - *3D Replay links on Embertide:* Enable **"Share every clip"** in `3D Replay Recorder`. When enabled, `e4d-render` reads `clip-links.json` (never exposing `owner_key`) and adds a 1-click **Watch in 3D on Embertide** link straight into the Discord embed alongside the MP4.
 
 That's it — trigger any Dink event in-game and your Discord channel will receive the rich Dink embed with an inline playable MP4!
 
@@ -72,7 +72,6 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 | `camera` | `recorded`, `follow`, `orbit`, `isometric` | Camera mode (default `recorded`) |
 | `thumbnail` | `0` / `1` | Prepend Dink's screenshot as Frame 0 poster thumbnail (default `1`) |
 | `embertide_link` | `0` / `1` | Inject 1-click Embertide 3D link from `clip-links.json` (default `1`) |
-| `attach_e4d` | `0` / `1` | Attach `.e4d` file when no Embertide link is present (default `1`) |
 
 ---
 

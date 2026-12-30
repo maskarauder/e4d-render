@@ -164,8 +164,6 @@ pub struct RouteRenderDefaults {
     pub thumbnail_from_screenshot: bool,
     /// Look up `clip-links.json` in `local_watch.dir` and inject the public Embertide 3D viewer link into the embed.
     pub include_embertide_link: bool,
-    /// Attach the `.e4d` replay file alongside the rendered MP4 in Discord (skipped automatically if total exceeds 9.5 MiB).
-    pub attach_e4d: bool,
     /// If true, keep Dink's original screenshot inside the embed in addition to attaching the MP4.
     pub keep_screenshot: bool,
     /// If true, forward Dink's original screenshot when rendering fails or the queue is saturated.
@@ -192,7 +190,6 @@ impl Default for RouteRenderDefaults {
             include_voice: true,
             thumbnail_from_screenshot: true,
             include_embertide_link: true,
-            attach_e4d: true,
             keep_screenshot: false,
             fallback_to_screenshot: true,
         }
@@ -220,7 +217,6 @@ pub struct RouteRenderOverrides {
     pub include_voice: Option<bool>,
     pub thumbnail_from_screenshot: Option<bool>,
     pub include_embertide_link: Option<bool>,
-    pub attach_e4d: Option<bool>,
     pub keep_screenshot: Option<bool>,
     pub fallback_to_screenshot: Option<bool>,
 }
@@ -268,8 +264,6 @@ pub struct RequestRenderOverrides {
     pub thumbnail_from_screenshot: Option<bool>,
     #[serde(alias = "embertide_link")]
     pub include_embertide_link: Option<bool>,
-    #[serde(alias = "e4d")]
-    pub attach_e4d: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,7 +271,6 @@ pub struct EffectiveJobSettings {
     pub render: RenderOptions,
     pub thumbnail_from_screenshot: bool,
     pub include_embertide_link: bool,
-    pub attach_e4d: bool,
     pub keep_screenshot: bool,
     pub fallback_to_screenshot: bool,
 }
@@ -566,7 +559,6 @@ impl ServiceConfig {
         let mut include_voice = d.include_voice;
         let mut thumbnail_from_screenshot = d.thumbnail_from_screenshot;
         let mut include_embertide_link = d.include_embertide_link;
-        let mut attach_e4d = d.attach_e4d;
         let mut keep_screenshot = d.keep_screenshot;
         let mut fallback_to_screenshot = d.fallback_to_screenshot;
 
@@ -631,9 +623,6 @@ impl ServiceConfig {
             }
             if let Some(v) = r.include_embertide_link {
                 include_embertide_link = v;
-            }
-            if let Some(v) = r.attach_e4d {
-                attach_e4d = v;
             }
             if let Some(v) = r.keep_screenshot {
                 keep_screenshot = v;
@@ -709,9 +698,6 @@ impl ServiceConfig {
         if let Some(v) = req.include_embertide_link {
             include_embertide_link = v;
         }
-        if let Some(v) = req.attach_e4d {
-            attach_e4d = v;
-        }
 
         width = width.clamp(320, 1280) & !1;
         height = height.clamp(240, 720) & !1;
@@ -748,7 +734,6 @@ impl ServiceConfig {
             },
             thumbnail_from_screenshot,
             include_embertide_link,
-            attach_e4d,
             keep_screenshot,
             fallback_to_screenshot,
         }
