@@ -23,7 +23,7 @@ You can run `e4d-render` right alongside RuneLite on the same computer with no V
 ### 2. Download a Release (or Build from Source)
 
 **Option A — Prebuilt binary (recommended):**
-Download the archive for your OS from the [GitHub Releases](https://github.com/maskarauder/e4d-render/releases) page and extract it (Windows `.zip` includes `start-windows.bat`; macOS `.tar.gz` includes `start-macos.command`).
+Download the archive for your OS from the [GitHub Releases](https://github.com/maskarauder/e4d-render/releases) page and extract it.
 
 **Option B — Build from source** (requires [Rust](https://rustup.rs/)):
 
@@ -37,9 +37,9 @@ The compiled binary is written to `target/release/e4d-render` (`target\release\e
 
 ### 3. Launch `quickstart`
 
-- **Windows:** Double-click `start-windows.bat` (inside your extracted release folder, or [`scripts/start-windows.bat`](scripts/start-windows.bat) when building from source)
-- **macOS:** Double-click `start-macos.command` (or run `./e4d-render quickstart` in Terminal)
-- **Linux:** Run `./e4d-render quickstart`
+- **Windows:** Double-click `e4d-render.exe` directly (launching with no arguments defaults to `quickstart`; [`scripts/start-windows.bat`](scripts/start-windows.bat) is also provided for source builds)
+- **macOS:** Double-click `start-macos.command` (or run `./e4d-render` in Terminal)
+- **Linux:** Run `./e4d-render` (or `./e4d-render quickstart`)
 
 On first launch, `quickstart` will:
 1. Ask for your Discord channel webhook URL (saved privately in `%APPDATA%\e4d-render\config.json` on Windows, `~/Library/Application Support/e4d-render/config.json` on macOS, or `~/.config/e4d-render/config.json` on Linux).

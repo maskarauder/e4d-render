@@ -10,7 +10,7 @@ use e4d_render::config::{
 use e4d_render::e4d::Recording;
 use e4d_render::platform::{
     default_desktop_data_dir, default_runelite_clips_dir, discover_ffmpeg_binary,
-    ffmpeg_install_hint, write_private_text_file,
+    ffmpeg_install_hint, launched_in_own_console, write_private_text_file,
 };
 use e4d_render::scene::{CameraConfig, CameraMode};
 use e4d_render::worker::{check_cache_dir_writable, check_ffmpeg_available};
@@ -23,8 +23,9 @@ use e4d_render::{render_e4d_to_mp4, resolve_resolution_preset, RenderOptions, Tr
     about = "Headless OSRS .e4d 3D replay renderer and Dink Discord webhook relay"
 )]
 struct Cli {
+    /// Subcommand to run (defaults to `quickstart` when launched with no arguments, e.g. double-clicking the executable)
     #[command(subcommand)]
-    cmd: Commands,
+    cmd: Option<Commands>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -267,7 +268,24 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        let res = run_quickstart(
+            None, None, None, None, false, None, None, None, false, false, false,
+        );
+        if let Err(err) = res {
+            if launched_in_own_console() {
+                eprintln!("\nError: {:#}\n", err);
+                let _ = write!(io::stderr(), "Press Enter to close...");
+                let _ = io::stderr().flush();
+                let mut _line = String::new();
+                let _ = io::stdin().read_line(&mut _line);
+                std::process::exit(1);
+            }
+            return Err(err);
+        }
+        return Ok(());
+    };
+    match cmd {
         Commands::Inspect { input } => {
             let rec = Recording::load(&input)?;
             println!("File:       {}", input.display());
@@ -875,5 +893,23 @@ fn init_tracing(json_logs: bool) {
             .init();
     } else {
         tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_invocation_defaults_to_quickstart() {
+        let cli = Cli::try_parse_from(["e4d-render"]).expect("zero-arg CLI should parse");
+        assert!(cli.cmd.is_none());
+    }
+
+    #[test]
+    fn explicit_subcommands_still_parse() {
+        let cli = Cli::try_parse_from(["e4d-render", "quickstart", "--setup-only"])
+            .expect("quickstart subcommand should parse");
+        assert!(matches!(cli.cmd, Some(Commands::Quickstart { setup_only: true, .. })));
     }
 }

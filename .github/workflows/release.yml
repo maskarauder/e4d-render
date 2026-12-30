@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,6 +22,8 @@ jobs:
   build:
     name: Build (${{ matrix.asset_suffix }})
     runs-on: ${{ matrix.os }}
+    environment: release
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +56,7 @@ jobs:
           fi
 
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
@@ -63,7 +66,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
@@ -77,7 +80,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package Windows zip
+      - name: Stage Windows release directory
         if: matrix.ext == 'zip'
         shell: pwsh
         run: |
@@ -85,8 +88,81 @@ jobs:
           $dir = "dist/e4d-render-$tag-${{ matrix.asset_suffix }}"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/e4d-render.exe" "$dir/e4d-render.exe"
-          Copy-Item "scripts/start-windows.bat" "$dir/start-windows.bat"
           Copy-Item "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md" "$dir/"
+
+      - name: Check Azure Trusted Signing configuration
+        if: matrix.ext == 'zip'
+        id: signing
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME || secrets.AZURE_SIGNING_ACCOUNT_NAME }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ vars.AZURE_SIGNING_CERT_PROFILE || secrets.AZURE_SIGNING_CERT_PROFILE }}
+        run: |
+          $required = @(
+            'AZURE_CLIENT_ID',
+            'AZURE_TENANT_ID',
+            'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT',
+            'AZURE_SIGNING_ACCOUNT_NAME',
+            'AZURE_SIGNING_CERT_PROFILE'
+          )
+          $present = @($required | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($present.Count -eq $required.Count) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } elseif ($present.Count -eq 0) {
+            Write-Host "::warning::Azure Trusted Signing is not configured in the 'release' environment; packaging unsigned Windows binary."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Error "Incomplete Azure Trusted Signing configuration; missing: $($missing -join ', ')"
+            exit 1
+          }
+
+      - name: Azure login (OIDC)
+        if: matrix.ext == 'zip' && steps.signing.outputs.enabled == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows binary with Azure Trusted Signing
+        if: matrix.ext == 'zip' && steps.signing.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME || secrets.AZURE_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE || secrets.AZURE_SIGNING_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist\e4d-render-${{ steps.meta.outputs.tag }}-${{ matrix.asset_suffix }}
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Authenticode signature
+        if: matrix.ext == 'zip' && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $exe = "dist/e4d-render-${{ steps.meta.outputs.tag }}-${{ matrix.asset_suffix }}/e4d-render.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          Write-Host "Signature status: $($sig.Status)"
+          Write-Host "Signer subject:   $($sig.SignerCertificate.Subject)"
+          Write-Host "Timestamp issuer: $($sig.TimeStamperCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') {
+            Write-Error "Authenticode signature verification failed: $($sig.Status) ($($sig.StatusMessage))"
+            exit 1
+          }
+
+      - name: Package Windows zip
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $dir = "dist/e4d-render-$tag-${{ matrix.asset_suffix }}"
           New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
           Compress-Archive -Path "$dir/*" -DestinationPath "artifacts/e4d-render-$tag-${{ matrix.asset_suffix }}.zip" -Force
 
@@ -111,7 +187,7 @@ jobs:
           tar -C dist -czf "artifacts/e4d-render-${TAG}-${{ matrix.asset_suffix }}.tar.gz" "e4d-render-${TAG}-${{ matrix.asset_suffix }}"
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset_suffix }}
           path: artifacts/*
@@ -121,6 +197,8 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
     steps:
       - name: Resolve release tag
         id: meta
@@ -132,7 +210,7 @@ jobs:
           fi
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true

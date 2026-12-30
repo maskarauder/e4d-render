@@ -35,6 +35,24 @@ pub fn apply_low_process_priority() -> bool {
     }
 }
 
+/// Returns `true` when this process is the sole owner of its Windows console window
+/// (i.e., double-clicked directly in Windows Explorer rather than run from an existing shell
+/// or spawned detached/hidden). Used to pause on fatal errors so the window stays readable.
+pub fn launched_in_own_console() -> bool {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
+        }
+        let mut pids = [0u32; 2];
+        unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Configure an external child process (`ffmpeg`) for quiet desktop execution:
 /// - On Windows, always hides console popups (`CREATE_NO_WINDOW`) and optionally sets
 ///   `BELOW_NORMAL_PRIORITY_CLASS`.
