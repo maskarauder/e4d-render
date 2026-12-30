@@ -11,6 +11,7 @@ use crate::e4d::{Recording, VoiceChunk, VOICE_SAMPLE_RATE};
 
 pub const OSRS_SAMPLE_RATE: u32 = 22_050;
 const MAX_SOUND_MS: usize = 15_000;
+const MAX_AUDIO_SPAN_S: f64 = 600.0;
 
 struct SynthTables {
     sine: Vec<i32>,
@@ -665,8 +666,15 @@ pub fn render_game_audio_wav(
     include_voice: bool,
     wav_path: &Path,
 ) -> Result<bool> {
-    let lead = lead_in_s.max(0.0);
-    let span = (end_s - start_s).max(0.1) + lead;
+    let lead = if lead_in_s.is_finite() {
+        lead_in_s.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    if !start_s.is_finite() || !end_s.is_finite() {
+        bail!("non-finite audio window ({}..{})", start_s, end_s);
+    }
+    let span = ((end_s - start_s).max(0.1) + lead).min(MAX_AUDIO_SPAN_S);
     let has_voice = include_voice && !rec.voice_chunks.is_empty();
     if rec.sounds.is_empty() && !has_voice {
         return Ok(false);
@@ -676,10 +684,9 @@ pub fn render_game_audio_wav(
     let mut needed: Vec<u32> = Vec::new();
     for ev in &rec.sounds {
         let ev_t = ev.t + (ev.delay as f64) * 0.02;
-        if ev_t >= start_s - 0.5 && ev_t < end_s {
-            if !needed.contains(&ev.sound_id) {
-                needed.push(ev.sound_id);
-            }
+        if ev_t.is_finite() && ev_t >= start_s - 0.5 && ev_t < end_s && !needed.contains(&ev.sound_id)
+        {
+            needed.push(ev.sound_id);
         }
     }
     if needed.is_empty() && !has_voice {
@@ -705,7 +712,7 @@ pub fn render_game_audio_wav(
     let mut mixed_any = false;
     for ev in &rec.sounds {
         let ev_t = ev.t + (ev.delay as f64) * 0.02;
-        if ev_t >= end_s || ev_t < start_s - 1.0 {
+        if !ev_t.is_finite() || ev_t >= end_s || ev_t < start_s - 1.0 {
             continue;
         }
         let Some(pcm) = assets.sound_pcm(ev.sound_id) else {
@@ -755,10 +762,13 @@ pub fn write_wav_mono_i16(path: &Path, sample_rate: u32, samples: &[i16]) -> Res
     if samples.is_empty() {
         bail!("cannot write empty WAV file");
     }
+    let data_bytes = u32::try_from(samples.len().saturating_mul(2))
+        .map_err(|_| anyhow::anyhow!("WAV audio stream exceeds 4 GiB RIFF limit"))?;
+    let riff_size = data_bytes
+        .checked_add(36)
+        .ok_or_else(|| anyhow::anyhow!("WAV RIFF header size overflow"))?;
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
-    let data_bytes = (samples.len() * 2) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
 
     w.write_all(b"RIFF")?;
     w.write_all(&riff_size.to_le_bytes())?;

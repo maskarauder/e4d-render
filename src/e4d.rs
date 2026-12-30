@@ -13,6 +13,7 @@ const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BINARY_ACTORS: usize = 65_536;
 const MAX_BINARY_SAMPLES_PER_ROW: usize = 16_384;
 const MAX_VOICE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RECORDING_DURATION_S: f64 = 86_400.0;
 pub const VOICE_SAMPLE_RATE: u32 = 16_000;
 
 struct StrictLimitReader<R> {
@@ -702,7 +703,12 @@ impl BinaryMotionDecoder {
             }
             let actor_idx = if index == 0 {
                 let len = read_leb128_u32_slice(bytes, &mut cur)? as usize;
-                if len == 0 || len > 128 || cur + len > bytes.len() || self.actors.len() >= MAX_BINARY_ACTORS {
+                let end = cur.checked_add(len);
+                if len == 0
+                    || len > 128
+                    || end.is_none_or(|e| e > bytes.len())
+                    || self.actors.len() >= MAX_BINARY_ACTORS
+                {
                     bail!("invalid binary motion actor definition (len={})", len);
                 }
                 let id = std::str::from_utf8(&bytes[cur..cur + len])
@@ -988,14 +994,11 @@ impl Recording {
         let mut have_anchor = false;
 
         loop {
-            match r.read(&mut tag_buf)? {
-                0 => {
-                    if frame_no == 0 {
-                        bail!("empty E4D v1 container (no header frame)");
-                    }
-                    break;
+            if r.read(&mut tag_buf)? == 0 {
+                if frame_no == 0 {
+                    bail!("empty E4D v1 container (no header frame)");
                 }
-                _ => {}
+                break;
             }
             let tag = tag_buf[0];
             frame_no += 1;
@@ -1026,13 +1029,21 @@ impl Recording {
             if kind == 1 {
                 // Anchor frame: length-prefixed motion template JSON
                 let tpl_len = read_leb128_u32_slice(&body, &mut cur)? as usize;
-                if tpl_len == 0 || cur + tpl_len > body.len() {
+                let Some(tpl_end) = cur.checked_add(tpl_len) else {
+                    bail!("E4D v1 anchor template length overflow at frame {}", frame_no);
+                };
+                if tpl_len == 0 || tpl_end > body.len() {
                     bail!("invalid E4D v1 anchor template length at frame {}", frame_no);
                 }
-                let tpl: Value = serde_json::from_slice(&body[cur..cur + tpl_len])
+                let tpl: Value = serde_json::from_slice(&body[cur..tpl_end])
                     .with_context(|| format!("invalid E4D v1 anchor JSON at frame {}", frame_no))?;
-                cur += tpl_len;
-                let t = tpl.get("elapsed_s").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                cur = tpl_end;
+                let t = tpl
+                    .get("elapsed_s")
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .unwrap_or(0.0)
+                    .min(MAX_RECORDING_DURATION_S);
                 ticks = (t * 10_000.0).round() as i64;
                 have_anchor = true;
             } else {
@@ -1048,19 +1059,22 @@ impl Recording {
                     .ok_or_else(|| anyhow::anyhow!("E4D v1 tick counter overflow"))?;
             }
 
-            let t = ticks as f64 / 10_000.0;
+            let t = (ticks as f64 / 10_000.0).clamp(0.0, MAX_RECORDING_DURATION_S);
             if t > rec.duration {
                 rec.duration = t;
             }
 
             if (tag & 4) != 0 {
                 let boats_len = read_leb128_u32_slice(&body, &mut cur)? as usize;
-                if boats_len == 0 || cur + boats_len > body.len() {
+                let Some(boats_end) = cur.checked_add(boats_len) else {
+                    bail!("E4D v1 boats array length overflow at frame {}", frame_no);
+                };
+                if boats_len == 0 || boats_end > body.len() {
                     bail!("invalid E4D v1 boats array length at frame {}", frame_no);
                 }
-                let boats_val: Value = serde_json::from_slice(&body[cur..cur + boats_len])
+                let boats_val: Value = serde_json::from_slice(&body[cur..boats_end])
                     .with_context(|| format!("invalid E4D v1 boats JSON at frame {}", frame_no))?;
-                cur += boats_len;
+                cur = boats_end;
                 if let Some(arr) = boats_val.as_array() {
                     let scene = rec.scenes.last_mut().unwrap();
                     ingest_boat_poses(t, arr, scene, &state.active_boats);
@@ -1079,7 +1093,12 @@ impl Recording {
 
     fn ingest_row(rec: &mut Self, state: &mut ParseState, v: &Value) -> Result<()> {
         let rtype = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
-        let t = v.get("elapsed_s").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let t = v
+            .get("elapsed_s")
+            .and_then(|x| x.as_f64())
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .unwrap_or(0.0)
+            .min(MAX_RECORDING_DURATION_S);
         if t > rec.duration {
             rec.duration = t;
         }
@@ -1944,7 +1963,7 @@ fn ingest_boat_poses(
 }
 
 fn record_actor_graphic(actor: &mut ActorTrack, t: f64, graphic_id: i32, graphic_height: i32) {
-    if graphic_id < 0 || graphic_id > 65535 {
+    if !(0..=65535).contains(&graphic_id) {
         if let Some(last) = actor.graphics.last_mut() {
             if last.end_t.is_infinite() {
                 last.end_t = t;
@@ -2464,8 +2483,8 @@ fn parse_microphone_chunk(
         return;
     }
     let mut pcm = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        pcm.push(i16::from_le_bytes([pair[0], pair[1]]));
+    for &pair in raw.as_chunks::<2>().0 {
+        pcm.push(i16::from_le_bytes(pair));
     }
     *total_bytes += raw.len();
     out.push(VoiceChunk { start_s, pcm });

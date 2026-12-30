@@ -974,7 +974,7 @@ pub fn build_hsl_palette(brightness: f64) -> Vec<[u8; 3]> {
     const HUE_OFFSET: f64 = 0.5 / 64.0;
     const SAT_OFFSET: f64 = 0.5 / 8.0;
     let mut pal = vec![[0u8; 3]; 65536];
-    for hsl in 0..65536usize {
+    for (hsl, slot) in pal.iter_mut().enumerate() {
         let hue = ((hsl >> 10) & 63) as f64 / 64.0 + HUE_OFFSET;
         let sat = ((hsl >> 7) & 7) as f64 / 8.0 + SAT_OFFSET;
         let lum = (hsl & 127) as f64 / 128.0;
@@ -1012,7 +1012,7 @@ pub fn build_hsl_palette(brightness: f64) -> Vec<[u8; 3]> {
         let r = (r.clamp(0.0, 1.0).powf(brightness) * 255.0).round() as u8;
         let g = (g.clamp(0.0, 1.0).powf(brightness) * 255.0).round() as u8;
         let b = (b.clamp(0.0, 1.0).powf(brightness) * 255.0).round() as u8;
-        pal[hsl] = [r, g, b];
+        *slot = [r, g, b];
     }
     pal
 }
@@ -1116,10 +1116,10 @@ pub fn decode_sprites(bytes: &[u8]) -> Result<Vec<SpriteFrame>> {
     }
     let mut pr = BinReader::new(&bytes[len - meta_size - pal_bytes..len - meta_size]);
     let mut palette = vec![[0u8; 3]; palette_len];
-    for i in 1..palette_len {
+    for slot in palette.iter_mut().skip(1) {
         let rgb = pr.read_u24()?;
         let rgb = if rgb == 0 { 1 } else { rgb };
-        palette[i] = [
+        *slot = [
             ((rgb >> 16) & 0xFF) as u8,
             ((rgb >> 8) & 0xFF) as u8,
             (rgb & 0xFF) as u8,
@@ -1131,10 +1131,30 @@ pub fn decode_sprites(bytes: &[u8]) -> Result<Vec<SpriteFrame>> {
     for i in 0..sprite_count {
         let w = widths[i];
         let h = heights[i];
-        let dim = w.saturating_mul(h);
+        let Some(dim) = w.checked_mul(h) else {
+            bail!("sprite dimensions {}x{} overflow", w, h);
+        };
+        if dim > 4096 * 4096 {
+            bail!("sprite dimensions {}x{} exceed safety limit", w, h);
+        }
         let flags = dr.read_u8()?;
         let vertical = (flags & 0b01) != 0;
         let has_alpha = (flags & 0b10) != 0;
+        let needed_bytes = if has_alpha {
+            dim.saturating_mul(2)
+        } else {
+            dim
+        };
+        if dr.remaining() < needed_bytes {
+            bail!(
+                "sprite frame {} ({}x{}) truncated: need {} bytes, have {}",
+                i,
+                w,
+                h,
+                needed_bytes,
+                dr.remaining()
+            );
+        }
 
         let mut indices = vec![0u8; dim];
         if !vertical {

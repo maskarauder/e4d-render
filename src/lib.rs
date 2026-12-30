@@ -25,10 +25,11 @@ use crate::e4d::Recording;
 use crate::scene::{CameraConfig, SceneRenderer};
 use crate::video::{decode_thumbnail_rgb24, save_png, VideoEncoder};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrimMode {
     /// Keep from `start_s` up to `start_s + max_duration_s`.
+    #[default]
     Start,
     /// When the clip is longer than `max_duration_s`, keep the final `max_duration_s` seconds
     /// so deaths, loot drops, and level-ups at the end of a clip are always preserved.
@@ -36,12 +37,6 @@ pub enum TrimMode {
     /// Center around the recording's `clip_at_s` trigger timestamp (with 3.5s post-trigger tail),
     /// falling back to `Tail` when `clip_at_s` is absent.
     AroundTrigger,
-}
-
-impl Default for TrimMode {
-    fn default() -> Self {
-        TrimMode::Start
-    }
 }
 
 /// Named resolution presets (all even dimensions for H.264 `yuv420p`).
@@ -164,6 +159,20 @@ pub fn render_recording_with_assets(
     opts: &RenderOptions,
 ) -> Result<RenderReport> {
     let t_total = Instant::now();
+    if !(16..=4096).contains(&opts.width)
+        || !(16..=4096).contains(&opts.height)
+        || !opts.width.is_multiple_of(2)
+        || !opts.height.is_multiple_of(2)
+    {
+        bail!(
+            "invalid render resolution {}x{} (must be even and within 16..=4096)",
+            opts.width,
+            opts.height
+        );
+    }
+    if !(1..=120).contains(&opts.fps) {
+        bail!("invalid render fps {} (must be within 1..=120)", opts.fps);
+    }
     let (net_req_before, net_bytes_before) = assets.raw.network_stats();
 
     let t1 = Instant::now();
@@ -189,6 +198,12 @@ pub fn render_recording_with_assets(
     let (start_s, end_s) = compute_time_window(rec, opts);
     let span = (end_s - start_s).max(0.1);
     let frame_count = ((span * opts.fps as f64).ceil() as usize).max(1);
+    if frame_count > 36_000 {
+        bail!(
+            "render frame count {} exceeds maximum safety limit of 36000 frames",
+            frame_count
+        );
+    }
 
     // Optional Frame-0 poster thumbnail (e.g. Dink's original RuneLite screenshot).
     // Discord strictly uses Frame 0 of the H.264 stream as the video thumbnail before Play is clicked.

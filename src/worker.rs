@@ -46,7 +46,7 @@ impl RevisionCachePool {
     pub fn get_or_open(&self, revision: i32) -> Result<Arc<AssetStore>> {
         let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
         {
-            let mut map = self.entries.lock().unwrap();
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((store, last_used)) = map.get_mut(&revision) {
                 *last_used = seq;
                 return Ok(Arc::clone(store));
@@ -58,7 +58,7 @@ impl RevisionCachePool {
         let store = Arc::new(AssetStore::new(raw));
         let _ = store.warm_configs();
 
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((existing, last_used)) = map.get_mut(&revision) {
             *last_used = seq;
             return Ok(Arc::clone(existing));
@@ -169,7 +169,7 @@ impl WorkerPool {
 
                     // Periodically enforce the OpenRS2 disk cache budget.
                     let n = jobs_processed.fetch_add(1, Ordering::Relaxed) + 1;
-                    if cfg.cache_max_bytes > 0 && n % 10 == 0 {
+                    if cfg.cache_max_bytes > 0 && n.is_multiple_of(10) {
                         let cache_dir = PathBuf::from(&cfg.cache_dir);
                         let max_bytes = cfg.cache_max_bytes;
                         let _ = tokio::task::spawn_blocking(move || {

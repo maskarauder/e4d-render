@@ -71,6 +71,7 @@ impl From<CliTrimMode> for TrimMode {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Inspect an .e4d file's header, duration, terrain, actors, cameras, and clip metadata
     Inspect {
@@ -466,16 +467,18 @@ fn main() -> Result<()> {
             let raw_token = generate_route_token();
             let token_sha256 = hash_token_hex(&raw_token);
 
-            let mut cfg = ServiceConfig::default();
-            cfg.listen = listen;
-            cfg.cache_dir = cache_dir;
-            cfg.allow_insecure_upstream = allow_insecure_upstream;
-            cfg.routes.push(RouteConfig {
-                id: route_id.clone(),
-                token_sha256,
-                discord_webhook_url: discord_webhook,
-                render: None,
-            });
+            let cfg = ServiceConfig {
+                listen,
+                cache_dir,
+                allow_insecure_upstream,
+                routes: vec![RouteConfig {
+                    id: route_id.clone(),
+                    token_sha256,
+                    discord_webhook_url: discord_webhook,
+                    render: None,
+                }],
+                ..ServiceConfig::default()
+            };
 
             write_private_config(&config, &cfg, false)?;
             let base = public_url.trim_end_matches('/');
@@ -729,29 +732,31 @@ fn run_quickstart(
                 .map(|p| p.to_string_lossy().to_string())
         };
 
-        let mut cfg = ServiceConfig::default();
-        cfg.listen = listen.clone();
-        cfg.cache_dir = data_dir.join("cache").to_string_lossy().to_string();
-        cfg.cache_max_bytes = 1024 * 1024 * 1024; // 1 GiB desktop disk cache cap
-        cfg.ffmpeg_bin = ffmpeg_opt.unwrap_or_else(|| "ffmpeg".into());
+        let mut cfg = ServiceConfig {
+            listen: listen.clone(),
+            cache_dir: data_dir.join("cache").to_string_lossy().to_string(),
+            cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB desktop disk cache cap
+            ffmpeg_bin: ffmpeg_opt.unwrap_or_else(|| "ffmpeg".into()),
+            local_watch: LocalWatchConfig {
+                dir: default_watch,
+                wait_secs: watch_wait_secs_opt.unwrap_or(10).min(60),
+                lookback_secs: 12,
+                clips_only: true,
+            },
+            allow_insecure_upstream,
+            routes: vec![RouteConfig {
+                id: "local-runelite".into(),
+                token_sha256,
+                discord_webhook_url: webhook,
+                render: None,
+            }],
+            ..ServiceConfig::default()
+        };
         cfg.worker.concurrency = 1;
         cfg.worker.max_queue = 8;
         cfg.worker.render_threads = threads_opt.unwrap_or(2).clamp(1, 16);
         cfg.worker.low_priority = true;
         cfg.worker.trim_heavy_caches_after_job = true;
-        cfg.local_watch = LocalWatchConfig {
-            dir: default_watch,
-            wait_secs: watch_wait_secs_opt.unwrap_or(10).min(60),
-            lookback_secs: 12,
-            clips_only: true,
-        };
-        cfg.allow_insecure_upstream = allow_insecure_upstream;
-        cfg.routes.push(RouteConfig {
-            id: "local-runelite".into(),
-            token_sha256,
-            discord_webhook_url: webhook,
-            render: None,
-        });
 
         write_private_config(&config_path, &cfg, false)?;
         let url = format!("http://{}/v1/dink/{}", listen, raw_token);

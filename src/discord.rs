@@ -15,6 +15,8 @@ pub struct AttachmentFile {
     pub bytes: Vec<u8>,
 }
 
+const MAX_RATE_LIMIT_ENTRIES: usize = 256;
+
 /// Async Discord webhook delivery client with per-webhook 429 rate-limit pacing and retry logic.
 /// Never follows redirects and never logs raw webhook URLs.
 pub struct DiscordClient {
@@ -107,9 +109,18 @@ impl DiscordClient {
 
         for attempt in 0..max_attempts {
             let wait_dur = {
-                let map = self.rate_limits.lock().unwrap();
-                map.get(&bucket_key)
-                    .and_then(|until| until.checked_duration_since(Instant::now()))
+                let now = Instant::now();
+                let mut map = self
+                    .rate_limits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let wait = map
+                    .get(&bucket_key)
+                    .and_then(|until| until.checked_duration_since(now));
+                if wait.is_none() {
+                    map.remove(&bucket_key);
+                }
+                wait
             };
             if let Some(d) = wait_dur {
                 tokio::time::sleep(d.min(Duration::from_secs(30))).await;
@@ -146,10 +157,25 @@ impl DiscordClient {
                             .unwrap_or(2.0)
                             .clamp(0.25, 30.0);
                         let delay = Duration::from_secs_f64(secs);
-                        self.rate_limits
-                            .lock()
-                            .unwrap()
-                            .insert(bucket_key.clone(), Instant::now() + delay);
+                        {
+                            let now = Instant::now();
+                            let mut map = self
+                                .rate_limits
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            // Prune expired buckets so long-running relays never leak memory.
+                            map.retain(|_, until| *until > now);
+                            if map.len() >= MAX_RATE_LIMIT_ENTRIES {
+                                if let Some(oldest_key) = map
+                                    .iter()
+                                    .min_by_key(|(_, until)| **until)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    map.remove(&oldest_key);
+                                }
+                            }
+                            map.insert(bucket_key.clone(), now + delay);
+                        }
                         tokio::time::sleep(delay).await;
                         continue;
                     }

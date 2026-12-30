@@ -168,10 +168,12 @@ impl Rect {
     }
 }
 
+type ItemIconCache = Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>;
+
 /// Time-indexed OSRS widget HUD snapshots + cached 3D item icons for fast parallel frame rendering.
 pub struct HudRenderer {
     snapshots: Vec<(f64, HudState)>,
-    item_icons: Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>,
+    item_icons: ItemIconCache,
 }
 
 impl HudRenderer {
@@ -273,6 +275,7 @@ impl HudRenderer {
         assets.raw.prefetch_groups(&batch);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_at(
         &self,
         fb: &mut FrameBuffer,
@@ -415,7 +418,7 @@ struct DrawCtx<'a> {
     state: &'a HudState,
     mounted: &'a HashMap<(u32, u32), Vec<u32>>,
     scale: f32,
-    item_icons: &'a Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>,
+    item_icons: &'a ItemIconCache,
 }
 
 fn draw_group(
@@ -746,25 +749,23 @@ fn draw_comp(
                 }
             }
         }
-        9 => {
+        9 if opacity > 0 => {
             // Line
-            if opacity > 0 {
-                let col = [
-                    ((comp.color >> 16) & 0xFF) as u8,
-                    ((comp.color >> 8) & 0xFF) as u8,
-                    (comp.color & 0xFF) as u8,
-                ];
-                draw_line_clipped(
-                    ctx.fb,
-                    rect.x,
-                    rect.y,
-                    rect.x + rect.w,
-                    rect.y + rect.h,
-                    clip,
-                    col,
-                    opacity,
-                );
-            }
+            let col = [
+                ((comp.color >> 16) & 0xFF) as u8,
+                ((comp.color >> 8) & 0xFF) as u8,
+                (comp.color & 0xFF) as u8,
+            ];
+            draw_line_clipped(
+                ctx.fb,
+                rect.x,
+                rect.y,
+                rect.x + rect.w,
+                rect.y + rect.h,
+                clip,
+                col,
+                opacity,
+            );
         }
         _ => {}
     }
@@ -1342,7 +1343,7 @@ fn format_item_qty(qty: i32) -> (String, [u8; 3]) {
 
 /// Render an OSRS 36x32 inventory item icon from its 3D `ItemDef` model (memoized once per item).
 fn get_or_render_item_icon(
-    cache: &Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>,
+    cache: &ItemIconCache,
     assets: &AssetStore,
     palette: &[[u8; 3]],
     item_id: u32,
@@ -1471,10 +1472,10 @@ fn render_item_icon_36x32(
     }
 
     let mut rgba = vec![[0u8; 4]; W * H];
-    for i in 0..(W * H) {
+    for (i, dst) in rgba.iter_mut().enumerate() {
         if fb.depth[i] < f32::INFINITY {
             let p = i * 3;
-            rgba[i] = [fb.rgb[p], fb.rgb[p + 1], fb.rgb[p + 2], 255];
+            *dst = [fb.rgb[p], fb.rgb[p + 1], fb.rgb[p + 2], 255];
         }
     }
 

@@ -127,7 +127,7 @@ impl FrameBuffer {
             let g = (sky[1] as f32 * k).min(255.0) as u8;
             let b = (sky[2] as f32 * k).min(255.0) as u8;
             let row = &mut rgb[y * width * 3..(y + 1) * width * 3];
-            for px in row.chunks_exact_mut(3) {
+            for px in row.as_chunks_mut::<3>().0 {
                 px[0] = r;
                 px[1] = g;
                 px[2] = b;

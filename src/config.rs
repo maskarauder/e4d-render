@@ -741,14 +741,14 @@ impl ServiceConfig {
 }
 
 fn validate_dims(width: usize, height: usize) -> Result<()> {
-    if width < 320 || width > 1920 || height < 240 || height > 1080 {
+    if !(320..=1920).contains(&width) || !(240..=1080).contains(&height) {
         bail!(
             "resolution {}x{} out of supported bounds (320x240..=1920x1080)",
             width,
             height
         );
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         bail!("resolution {}x{} must have even width and height", width, height);
     }
     Ok(())
@@ -779,6 +779,11 @@ pub fn write_private_config(path: &Path, cfg: &ServiceConfig, overwrite: bool) -
     let mut file = opts
         .open(path)
         .with_context(|| format!("writing private config {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     file.write_all(&json)?;
     file.write_all(b"\n")?;
     file.sync_all()?;

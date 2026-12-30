@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{RequestRenderOverrides, ServiceConfig};
@@ -20,11 +21,34 @@ use crate::queue::{create_local_queue, EnqueueError, JobQueueSender, RenderJob};
 use crate::worker::WorkerPool;
 use crate::TrimMode;
 
+const MAX_MULTIPART_FIELDS: usize = 32;
+
 pub struct AppState {
     pub cfg: Arc<ServiceConfig>,
     pub queue: JobQueueSender,
     pub discord: Arc<DiscordClient>,
     pub local_watcher: Option<Arc<LocalClipMatcher>>,
+    /// Caps concurrent background passthrough / local-watch / fallback tasks so bursts
+    /// holding screenshots & payloads cannot bypass `max_queue` and exhaust memory.
+    pub bg_semaphore: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new(
+        cfg: Arc<ServiceConfig>,
+        queue: JobQueueSender,
+        discord: Arc<DiscordClient>,
+        local_watcher: Option<Arc<LocalClipMatcher>>,
+    ) -> Self {
+        let max_bg = cfg.worker.max_queue.saturating_mul(2).max(16);
+        Self {
+            cfg,
+            queue,
+            discord,
+            local_watcher,
+            bg_semaphore: Arc::new(Semaphore::new(max_bg)),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -182,9 +206,10 @@ async fn handle_dink_webhook(
             let multipart = match Multipart::from_request(request, &state).await {
                 Ok(m) => m,
                 Err(err) => {
+                    debug!(error = %err, "rejected invalid multipart request");
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("invalid multipart request: {}", err) })),
+                        Json(json!({ "error": "invalid multipart request" })),
                     )
                         .into_response();
                 }
@@ -199,9 +224,10 @@ async fn handle_dink_webhook(
             let body_bytes = match axum::body::to_bytes(request.into_body(), 1024 * 1024).await {
                 Ok(b) => b,
                 Err(err) => {
+                    debug!(error = %err, "rejected oversized or unreadable JSON body");
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        Json(json!({ "error": format!("failed reading JSON body: {}", err) })),
+                        Json(json!({ "error": "JSON body too large or unreadable" })),
                     )
                         .into_response();
                 }
@@ -264,6 +290,15 @@ async fn handle_dink_webhook(
             .unwrap_or(true);
         if watch_enabled {
             if let Some(watcher) = state.local_watcher.clone() {
+                let Ok(permit) = state.bg_semaphore.clone().try_acquire_owned() else {
+                    warn!(job_id = %job_id, route_id = %route.id, "background relay task limit reached");
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "5")],
+                        Json(json!({ "error": "too many concurrent pending webhooks" })),
+                    )
+                        .into_response();
+                };
                 let cfg = Arc::clone(&state.cfg);
                 let discord = Arc::clone(&state.discord);
                 let queue = state.queue.clone();
@@ -272,6 +307,7 @@ async fn handle_dink_webhook(
                 let job_id_bg = job_id.clone();
 
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Some((clip_path, paired_e4d)) = watcher
                         .wait_for_matching_clip(payload_json.as_deref())
                         .await
@@ -376,6 +412,15 @@ async fn handle_dink_webhook(
             }
         }
 
+        let Ok(permit) = state.bg_semaphore.clone().try_acquire_owned() else {
+            warn!(job_id = %job_id, route_id = %route.id, "background relay task limit reached");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "5")],
+                Json(json!({ "error": "too many concurrent pending webhooks" })),
+            )
+                .into_response();
+        };
         let discord = Arc::clone(&state.discord);
         let queue = state.queue.clone();
         let route_id = route.id.clone();
@@ -384,6 +429,7 @@ async fn handle_dink_webhook(
         let job_id_bg = job_id.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             match discord
                 .post_passthrough(
                     &webhook_url,
@@ -452,37 +498,40 @@ async fn handle_dink_webhook(
             if effective.fallback_to_screenshot
                 && (dropped_job.screenshot.is_some() || dropped_job.payload_json.is_some())
             {
-                let discord = Arc::clone(&state.discord);
-                let queue = state.queue.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = discord
-                        .post_passthrough(
-                            &dropped_job.discord_webhook_url,
-                            dropped_job.thread_id.as_deref(),
-                            dropped_job.payload_json.as_deref(),
-                            dropped_job.screenshot,
-                        )
-                        .await
-                    {
-                        error!(
-                            job_id = %dropped_job.job_id,
-                            route_id = %dropped_job.route_id,
-                            error = %err,
-                            "queue-full fallback delivery failed"
-                        );
-                    } else {
-                        queue.metrics().on_fallback_only();
-                    }
-                });
-                return (
-                    StatusCode::ACCEPTED,
-                    Json(json!({
-                        "status": "fallback_forwarded",
-                        "reason": "queue_full",
-                        "job_id": job_id,
-                    })),
-                )
-                    .into_response();
+                if let Ok(permit) = state.bg_semaphore.clone().try_acquire_owned() {
+                    let discord = Arc::clone(&state.discord);
+                    let queue = state.queue.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = discord
+                            .post_passthrough(
+                                &dropped_job.discord_webhook_url,
+                                dropped_job.thread_id.as_deref(),
+                                dropped_job.payload_json.as_deref(),
+                                dropped_job.screenshot,
+                            )
+                            .await
+                        {
+                            error!(
+                                job_id = %dropped_job.job_id,
+                                route_id = %dropped_job.route_id,
+                                error = %err,
+                                "queue-full fallback delivery failed"
+                            );
+                        } else {
+                            queue.metrics().on_fallback_only();
+                        }
+                    });
+                    return (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "status": "fallback_forwarded",
+                            "reason": "queue_full",
+                            "job_id": job_id,
+                        })),
+                    )
+                        .into_response();
+                }
             }
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -520,12 +569,20 @@ async fn parse_dink_multipart(
     let mut e4d_bytes: Option<Vec<u8>> = None;
     let mut e4d_filename: Option<String> = None;
 
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
+    let mut field_count = 0usize;
+    while let Some(field) = multipart.next_field().await.map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
-            format!("error reading multipart field: {}", e),
+            "error reading multipart field".to_string(),
         )
     })? {
+        field_count += 1;
+        if field_count > MAX_MULTIPART_FIELDS {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("multipart request exceeds {} fields limit", MAX_MULTIPART_FIELDS),
+            ));
+        }
         let name = field.name().unwrap_or("").to_ascii_lowercase();
         let file_name = field.file_name().map(|s| s.to_string());
         let content_type = field
@@ -730,16 +787,17 @@ pub async fn run_server(cfg: ServiceConfig) -> Result<()> {
     let local_watcher = LocalClipMatcher::from_config(
         &cfg.local_watch,
         cfg.worker.max_e4d_compressed_bytes,
+        cfg.worker.max_e4d_decompressed_bytes,
     )
     .map(Arc::new);
     let workers = WorkerPool::spawn(Arc::clone(&cfg), queue_rx, Arc::clone(&discord));
 
-    let state = Arc::new(AppState {
-        cfg: Arc::clone(&cfg),
-        queue: queue_tx.clone(),
+    let state = Arc::new(AppState::new(
+        Arc::clone(&cfg),
+        queue_tx.clone(),
         discord,
-        local_watcher: local_watcher.clone(),
-    });
+        local_watcher.clone(),
+    ));
     let app = build_router(state);
 
     let listener = TcpListener::bind(addr)

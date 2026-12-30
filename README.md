@@ -12,7 +12,6 @@ You can run `e4d-render` right alongside RuneLite on the same computer with no V
 
 ### 1. Prerequisites
 
-- **Rust toolchain** (to build from source): install via [rustup.rs](https://rustup.rs/)
 - **FFmpeg** (only runtime dependency):
   - **Windows:** `winget install Gyan.FFmpeg` (or place `ffmpeg.exe` next to `e4d-render.exe`)
   - **macOS:** `brew install ffmpeg` (or place `ffmpeg` next to `e4d-render`)
@@ -21,21 +20,26 @@ You can run `e4d-render` right alongside RuneLite on the same computer with no V
   - **Dink** (Plugin Hub)
   - **3D Replay Recorder** (Plugin Hub)
 
-### 2. Clone & Build
+### 2. Download a Release (or Build from Source)
+
+**Option A — Prebuilt binary (recommended):**
+Download the archive for your OS from the [GitHub Releases](https://github.com/maskarauder/e4d-render/releases) page and extract it (Windows `.zip` includes `start-windows.bat`; macOS `.tar.gz` includes `start-macos.command`).
+
+**Option B — Build from source** (requires [Rust](https://rustup.rs/)):
 
 ```sh
 git clone https://github.com/maskarauder/e4d-render.git
 cd e4d-render
-cargo build --release
+cargo build --release --locked
 ```
 
 The compiled binary is written to `target/release/e4d-render` (`target\release\e4d-render.exe` on Windows).
 
 ### 3. Launch `quickstart`
 
-- **Windows:** Double-click [`scripts/start-windows.bat`](scripts/start-windows.bat) (or run `.\target\release\e4d-render.exe quickstart`)
-- **macOS:** Double-click [`scripts/start-macos.command`](scripts/start-macos.command) (or run `./target/release/e4d-render quickstart`)
-- **Linux:** Run `./target/release/e4d-render quickstart`
+- **Windows:** Double-click `start-windows.bat` (inside your extracted release folder, or [`scripts/start-windows.bat`](scripts/start-windows.bat) when building from source)
+- **macOS:** Double-click `start-macos.command` (or run `./e4d-render quickstart` in Terminal)
+- **Linux:** Run `./e4d-render quickstart`
 
 On first launch, `quickstart` will:
 1. Ask for your Discord channel webhook URL (saved privately in `%APPDATA%\e4d-render\config.json` on Windows, `~/Library/Application Support/e4d-render/config.json` on macOS, or `~/.config/e4d-render/config.json` on Linux).
@@ -85,7 +89,7 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
   - Authentic OpenRS2 prayer/PK headicons, `multihitsplats`, bitmap fonts, 3D inventory item icon projection, and edge-anchored `osrs.widgets` HUD (compass, minimap, orbs, XP drops, inventory/prayer panels, chatbox, boss HP bar, and click markers).
   - Jagex Index 4 procedural SFX synthesizer plus optional embedded 16 kHz microphone (`osrs.microphone`) or sidecar voice audio mixing.
 - **Hardened Dink Webhook Relay (`src/server.rs`, `src/local_watch.rs`, `src/queue.rs`, `src/worker.rs`, `src/discord.rs`):**
-  - Constant-time SHA-256 route-token authentication and strict Discord webhook URL allowlist (SSRF-proof).
+  - Constant-time SHA-256 route-token authentication, strict Discord webhook URL allowlist (SSRF-proof, redirects disabled), private `0600` config/token permissions on Unix, and bounded concurrency/decompression/rate-limit budgets.
   - Immediate `202 Accepted` async queueing so Dink never times out, per-webhook `429 Retry-After` pacing, tail-trimmed clip duration (preserving deaths/drops at the end), and adaptive H.264/AAC encoding targeting Discord's 10 MB webhook cap.
 
 ---

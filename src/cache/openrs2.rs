@@ -1,14 +1,51 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::cache::js5::{decompress_js5_container, unpack_group_files, ReferenceTable};
 
 const OPENRS2_BASE: &str = "https://archive.openrs2.org";
+const MAX_OPENRS2_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_OPENRS2_GROUP_BYTES: u64 = 64 * 1024 * 1024;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type ArchiveGroupMap = HashMap<(u8, u32), HashMap<u32, Vec<u8>>>;
+
+fn read_bounded(reader: impl Read, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", label))?;
+    if buf.len() as u64 > max_bytes {
+        bail!("{} exceeded maximum allowed size of {} bytes", label, max_bytes);
+    }
+    Ok(buf)
+}
+
+fn write_atomic_temp(dest: &Path, bytes: &[u8]) {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    let tmp = dest.with_file_name(format!(".{}.{}.{}.tmp", base_name, pid, seq));
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, dest).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct OpenRs2CacheEntry {
@@ -37,7 +74,7 @@ pub struct OpenRs2Cache {
     agent: ureq::Agent,
     ref_tables: Mutex<HashMap<u8, ReferenceTable>>,
     /// index -> group -> file_id -> decompressed bytes
-    archive_files: Mutex<HashMap<(u8, u32), HashMap<u32, Vec<u8>>>>,
+    archive_files: Mutex<ArchiveGroupMap>,
     /// index -> group -> raw decompressed group payload (for single-file groups like Index 7 models)
     raw_groups: Mutex<HashMap<(u8, u32), Vec<u8>>>,
     fetched_bytes: Mutex<u64>,
@@ -52,7 +89,11 @@ impl OpenRs2Cache {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
-            .user_agent("e4d-render/0.1 (OSRS 3D replay renderer PoC)")
+            .user_agent(concat!(
+                "e4d-render/",
+                env!("CARGO_PKG_VERSION"),
+                " (OSRS 3D replay renderer)"
+            ))
             .build();
 
         let (cache_id, resolved_rev) = if let Some(id) = override_cache_id {
@@ -95,8 +136,7 @@ impl OpenRs2Cache {
             .get(&url)
             .call()
             .with_context(|| format!("fetching {}", url))?;
-        let mut body = Vec::new();
-        resp.into_reader().read_to_end(&mut body)?;
+        let body = read_bounded(resp.into_reader(), MAX_OPENRS2_INDEX_BYTES, "OpenRS2 caches.json")?;
         let parsed: Vec<OpenRs2CacheEntry> = serde_json::from_slice(&body)
             .context("parsing OpenRS2 caches.json")?;
         // Keep only OSRS live entries in our local cached index file so it's tiny & fast to reload.
@@ -104,9 +144,8 @@ impl OpenRs2Cache {
             .into_iter()
             .filter(|e| e.scope == "runescape" && e.game == "oldschool" && e.environment == "live")
             .collect();
-        let tmp = index_path.with_extension("json.tmp");
-        if fs::write(&tmp, serde_json::to_vec(&osrs)?).is_ok() {
-            let _ = fs::rename(&tmp, index_path);
+        if let Ok(encoded) = serde_json::to_vec(&osrs) {
+            write_atomic_temp(index_path, &encoded);
         }
         Ok(osrs)
     }
@@ -124,10 +163,8 @@ impl OpenRs2Cache {
             }
             for b in &e.builds {
                 if let Some(major) = b.major {
-                    if major == target_revision {
-                        if best_exact.map(|cur| e.id > cur.id).unwrap_or(true) {
-                            best_exact = Some(e);
-                        }
+                    if major == target_revision && best_exact.map(|cur| e.id > cur.id).unwrap_or(true) {
+                        best_exact = Some(e);
                     }
                     let dist = (major - target_revision).abs();
                     let better = match best_nearest {
@@ -246,19 +283,15 @@ impl OpenRs2Cache {
             .get(&url)
             .call()
             .with_context(|| format!("GET {}", url))?;
-        let mut buf = Vec::new();
-        resp.into_reader().read_to_end(&mut buf)?;
+        let buf = read_bounded(resp.into_reader(), MAX_OPENRS2_GROUP_BYTES, &url)?;
 
-        *self.fetched_bytes.lock().unwrap() += buf.len() as u64;
-        *self.fetched_count.lock().unwrap() += 1;
+        *self.fetched_bytes.lock().unwrap_or_else(|e| e.into_inner()) += buf.len() as u64;
+        *self.fetched_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
 
         if let Some(parent) = local_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = local_path.with_extension("dat.tmp");
-        if fs::write(&tmp, &buf).is_ok() {
-            let _ = fs::rename(&tmp, &local_path);
-        }
+        write_atomic_temp(&local_path, &buf);
         Ok(buf)
     }
 

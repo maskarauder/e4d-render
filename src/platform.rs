@@ -208,6 +208,11 @@ pub fn write_private_text_file(path: &Path, content: &str) -> Result<()> {
     let mut file = opts
         .open(path)
         .with_context(|| format!("writing private file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     Ok(())

@@ -23,6 +23,10 @@ impl<'a> BinReader<'a> {
         self.data.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
@@ -209,6 +213,9 @@ impl<'a> BinReader<'a> {
     }
 }
 
+const MAX_JS5_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JS5_GROUPS: usize = 1_000_000;
+
 /// Decompress a JS5 container (OpenRS2 `.dat` group payload).
 /// Header: `[compression: u8][compressed_len: u32]([uncompressed_len: u32] if compressed)[payload][optional 2-byte version]`
 pub fn decompress_js5_container(raw: &[u8]) -> Result<Vec<u8>> {
@@ -219,36 +226,77 @@ pub fn decompress_js5_container(raw: &[u8]) -> Result<Vec<u8>> {
     let comp_len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
     match compression {
         0 => {
-            let end = 5 + comp_len;
+            let end = 5usize
+                .checked_add(comp_len)
+                .ok_or_else(|| anyhow!("JS5 uncompressed length overflow"))?;
             if end > raw.len() {
                 bail!("JS5 uncompressed length {} exceeds container {}", comp_len, raw.len());
+            }
+            if comp_len > MAX_JS5_DECOMPRESSED_BYTES {
+                bail!(
+                    "JS5 uncompressed payload ({} bytes) exceeds limit ({} bytes)",
+                    comp_len,
+                    MAX_JS5_DECOMPRESSED_BYTES
+                );
             }
             Ok(raw[5..end].to_vec())
         }
         1 => {
-            if raw.len() < 9 + comp_len {
-                bail!("JS5 bzip2 payload truncated: need {}, have {}", 9 + comp_len, raw.len());
+            let end = 9usize
+                .checked_add(comp_len)
+                .ok_or_else(|| anyhow!("JS5 bzip2 length overflow"))?;
+            if raw.len() < end {
+                bail!("JS5 bzip2 payload truncated: need {}, have {}", end, raw.len());
             }
             let uncomp_len = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
-            let payload = &raw[9..9 + comp_len];
+            if uncomp_len > MAX_JS5_DECOMPRESSED_BYTES {
+                bail!(
+                    "JS5 bzip2 declared size ({} bytes) exceeds limit ({} bytes)",
+                    uncomp_len,
+                    MAX_JS5_DECOMPRESSED_BYTES
+                );
+            }
+            let payload = &raw[9..end];
             // OSRS strips the 4-byte "BZh1" header from bzip2 payloads.
             let mut prefixed = Vec::with_capacity(4 + payload.len());
             prefixed.extend_from_slice(b"BZh1");
             prefixed.extend_from_slice(payload);
-            let mut dec = BzDecoder::new(&prefixed[..]);
-            let mut out = Vec::with_capacity(uncomp_len);
+            let mut dec = BzDecoder::new(&prefixed[..]).take(MAX_JS5_DECOMPRESSED_BYTES as u64 + 1);
+            let mut out = Vec::with_capacity(uncomp_len.min(1024 * 1024));
             dec.read_to_end(&mut out).context("bzip2 decompression failed")?;
+            if out.len() > MAX_JS5_DECOMPRESSED_BYTES {
+                bail!(
+                    "JS5 bzip2 decompressed size exceeds limit ({} bytes)",
+                    MAX_JS5_DECOMPRESSED_BYTES
+                );
+            }
             Ok(out)
         }
         2 => {
-            if raw.len() < 9 + comp_len {
-                bail!("JS5 gzip payload truncated: need {}, have {}", 9 + comp_len, raw.len());
+            let end = 9usize
+                .checked_add(comp_len)
+                .ok_or_else(|| anyhow!("JS5 gzip length overflow"))?;
+            if raw.len() < end {
+                bail!("JS5 gzip payload truncated: need {}, have {}", end, raw.len());
             }
             let uncomp_len = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
-            let payload = &raw[9..9 + comp_len];
-            let mut dec = GzDecoder::new(payload);
-            let mut out = Vec::with_capacity(uncomp_len);
+            if uncomp_len > MAX_JS5_DECOMPRESSED_BYTES {
+                bail!(
+                    "JS5 gzip declared size ({} bytes) exceeds limit ({} bytes)",
+                    uncomp_len,
+                    MAX_JS5_DECOMPRESSED_BYTES
+                );
+            }
+            let payload = &raw[9..end];
+            let mut dec = GzDecoder::new(payload).take(MAX_JS5_DECOMPRESSED_BYTES as u64 + 1);
+            let mut out = Vec::with_capacity(uncomp_len.min(1024 * 1024));
             dec.read_to_end(&mut out).context("gzip decompression failed")?;
+            if out.len() > MAX_JS5_DECOMPRESSED_BYTES {
+                bail!(
+                    "JS5 gzip decompressed size exceeds limit ({} bytes)",
+                    MAX_JS5_DECOMPRESSED_BYTES
+                );
+            }
             Ok(out)
         }
         other => bail!("unsupported JS5 compression type {}", other),
@@ -291,6 +339,13 @@ impl ReferenceTable {
         };
 
         let group_count = read_count(&mut r)? as usize;
+        if group_count > MAX_JS5_GROUPS || group_count > r.remaining() {
+            bail!(
+                "JS5 reference table group_count {} exceeds bounds (remaining={})",
+                group_count,
+                r.remaining()
+            );
+        }
         let mut group_ids = Vec::with_capacity(group_count);
         let mut last = 0u32;
         for _ in 0..group_count {
@@ -299,12 +354,21 @@ impl ReferenceTable {
         }
 
         if named {
-            r.skip(group_count * 4)?;
+            let skip_bytes = group_count
+                .checked_mul(4)
+                .ok_or_else(|| anyhow!("JS5 named hashes length overflow"))?;
+            r.skip(skip_bytes)?;
         }
         // CRCs
-        r.skip(group_count * 4)?;
+        let crc_bytes = group_count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("JS5 CRC table length overflow"))?;
+        r.skip(crc_bytes)?;
         if sized {
-            r.skip(group_count * 8)?;
+            let sized_bytes = group_count
+                .checked_mul(8)
+                .ok_or_else(|| anyhow!("JS5 size table length overflow"))?;
+            r.skip(sized_bytes)?;
         }
 
         let mut revisions = Vec::with_capacity(group_count);
@@ -320,6 +384,14 @@ impl ReferenceTable {
         let mut groups = HashMap::with_capacity(group_count);
         for i in 0..group_count {
             let n = file_counts[i];
+            if n > r.remaining() {
+                bail!(
+                    "JS5 group {} file_count {} exceeds remaining bytes {}",
+                    group_ids[i],
+                    n,
+                    r.remaining()
+                );
+            }
             let mut fids = Vec::with_capacity(n);
             let mut last_f = 0u32;
             for _ in 0..n {
@@ -360,7 +432,11 @@ pub fn unpack_group_files(decompressed: &[u8], file_ids: &[u32]) -> Result<HashM
         bail!("empty multi-file archive");
     }
     let chunks = *decompressed.last().unwrap() as usize;
-    let footer_bytes = 1 + chunks * files_count * 4;
+    let footer_bytes = chunks
+        .checked_mul(files_count)
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| anyhow!("multi-file archive footer size overflow"))?;
     if footer_bytes > decompressed.len() {
         bail!(
             "multi-file archive footer {} exceeds payload {}",
@@ -368,38 +444,51 @@ pub fn unpack_group_files(decompressed: &[u8], file_ids: &[u32]) -> Result<HashM
             decompressed.len()
         );
     }
+    let data_len = decompressed.len() - footer_bytes;
 
     let mut r = BinReader::new(decompressed);
-    r.set_pos(decompressed.len() - footer_bytes)?;
+    r.set_pos(data_len)?;
 
-    let mut chunk_sizes = vec![vec![0usize; chunks]; files_count];
+    let mut chunk_sizes = vec![vec![0usize; files_count]; chunks];
     let mut total_sizes = vec![0usize; files_count];
+    let mut grand_total = 0usize;
 
-    for c in 0..chunks {
+    for row in &mut chunk_sizes {
         let mut acc: i32 = 0;
-        for f in 0..files_count {
+        for (f, slot) in row.iter_mut().enumerate() {
             let delta = r.read_i32()?;
             acc = acc.wrapping_add(delta);
             if acc < 0 {
                 bail!("negative chunk size {} in archive", acc);
             }
             let sz = acc as usize;
-            chunk_sizes[f][c] = sz;
-            total_sizes[f] += sz;
+            *slot = sz;
+            total_sizes[f] = total_sizes[f]
+                .checked_add(sz)
+                .ok_or_else(|| anyhow!("archive file size overflow"))?;
+            grand_total = grand_total
+                .checked_add(sz)
+                .ok_or_else(|| anyhow!("archive total size overflow"))?;
+            if grand_total > data_len {
+                bail!(
+                    "multi-file archive chunk sizes ({}) exceed payload data ({})",
+                    grand_total,
+                    data_len
+                );
+            }
         }
     }
 
     let mut buffers: Vec<Vec<u8>> = total_sizes.into_iter().map(Vec::with_capacity).collect();
     r.set_pos(0)?;
-    for c in 0..chunks {
-        for f in 0..files_count {
-            let sz = chunk_sizes[f][c];
+    for row in &chunk_sizes {
+        for (f, &sz) in row.iter().enumerate() {
             let slice = r.read_bytes(sz)?;
             buffers[f].extend_from_slice(slice);
         }
     }
 
-    for (fid, buf) in file_ids.iter().copied().zip(buffers.into_iter()) {
+    for (fid, buf) in file_ids.iter().copied().zip(buffers) {
         out.insert(fid, buf);
     }
     Ok(out)

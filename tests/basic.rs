@@ -79,7 +79,7 @@ fn rasterizer_draws_visible_triangle() {
         uv2: [0.0, 1.0],
     };
     fb.draw_world_tri(&cam, &tri, true, 2000.0, 4000.0);
-    let lit_pixels = fb.rgb.chunks_exact(3).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+    let lit_pixels = fb.rgb.as_chunks::<3>().0.iter().filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
     assert!(lit_pixels > 500, "expected >500 lit pixels, got {}", lit_pixels);
 }
 
@@ -108,7 +108,7 @@ fn decode_real_osrs_headicons_hitsplats_and_font() {
     // Hitsplat defs (Index 2, group 32): 12=BLOCK_ME, 13=BLOCK_OTHER, 16=DAMAGE_ME, 17=DAMAGE_OTHER, 43=MAX_ME
     for id in [0u32, 1, 2, 12, 13, 16, 17, 43, 65] {
         if let Ok(Some(raw_b)) = assets.raw.get_file(2, 32, id) {
-            println!("RAW hitsplat {} ({} bytes): {:02X?}", id, raw_b.len(), &raw_b);
+            println!("RAW hitsplat {} ({} bytes): {:02X?}", id, raw_b.len(), raw_b);
         }
         if let Some(def) = assets.hitsplat(id) {
             println!(
@@ -620,4 +620,76 @@ fn spotanim_fireworks_411_hides_finished_bursts() {
         "expected active burst 1 to remain visible at frame 12, got {} faces",
         lit.faces.len()
     );
+}
+
+#[test]
+fn js5_decompression_and_archive_bounds_reject_malformed_bombs() {
+    use e4d_render::cache::defs::decode_sprites;
+    use e4d_render::cache::js5::{decompress_js5_container, unpack_group_files, ReferenceTable};
+
+    // 1. Forged JS5 gzip header declaring 0xFFFF_FFFF uncompressed bytes must fail cleanly without OOM.
+    let mut forged_gzip = Vec::new();
+    forged_gzip.push(2); // gzip
+    forged_gzip.extend_from_slice(&4u32.to_be_bytes()); // comp_len = 4
+    forged_gzip.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes()); // huge declared uncomp_len
+    forged_gzip.extend_from_slice(&[0u8; 4]);
+    assert!(decompress_js5_container(&forged_gzip).is_err());
+
+    // 2. Forged ReferenceTable with protocol=7 big-smart group_count = 0x7FFF_FFFF must fail cleanly.
+    let forged_ref = [
+        7u8, // protocol 7
+        0, 0, 0, 1, // revision
+        0, // flags
+        0xFF, 0xFF, 0xFF, 0xFF, // big_smart = 0x7FFF_FFFF
+    ];
+    assert!(ReferenceTable::parse(&forged_ref).is_err());
+
+    // 3. Forged multi-file archive footer claiming huge chunk size inside tiny payload must fail cleanly.
+    let mut forged_archive = Vec::new();
+    forged_archive.extend_from_slice(&0x7FFF_0000i32.to_be_bytes()); // file 0 chunk 0 delta
+    forged_archive.extend_from_slice(&0i32.to_be_bytes()); // file 1 chunk 0 delta
+    forged_archive.push(1); // 1 chunk
+    assert!(unpack_group_files(&forged_archive, &[0, 1]).is_err());
+
+    // 4. Forged sprite header declaring 65535x65535 dimensions inside tiny buffer must fail cleanly.
+    let mut forged_sprite = Vec::new();
+    forged_sprite.push(0); // flags byte
+    forged_sprite.extend_from_slice(&65535u16.to_be_bytes()); // max_w
+    forged_sprite.extend_from_slice(&65535u16.to_be_bytes()); // max_h
+    forged_sprite.push(0); // palette_len - 1 = 0
+    forged_sprite.extend_from_slice(&0u16.to_be_bytes()); // off_x
+    forged_sprite.extend_from_slice(&0u16.to_be_bytes()); // off_y
+    forged_sprite.extend_from_slice(&65535u16.to_be_bytes()); // width
+    forged_sprite.extend_from_slice(&65535u16.to_be_bytes()); // height
+    forged_sprite.extend_from_slice(&1u16.to_be_bytes()); // sprite_count = 1
+    assert!(decode_sprites(&forged_sprite).is_err());
+}
+
+#[test]
+fn e4d_parser_clamps_extreme_timestamps_and_rejects_bad_binary_lengths() {
+    use e4d_render::e4d::Recording;
+
+    // Absurd elapsed_s in JSONL must not produce an infinite or multi-year recording duration.
+    let jsonl = concat!(
+        r#"{"type":"mccr.header","elapsed_s":0.0,"osrs":{"cache_revision":243}}"#,
+        "\n",
+        r#"{"type":"osrs.environment","elapsed_s":1e15,"payload":{"sky_color":123456}}"#,
+        "\n"
+    );
+    let rec = Recording::load_from_bytes(jsonl.as_bytes(), 1024 * 1024).unwrap();
+    assert!(rec.duration.is_finite() && rec.duration <= 86_400.0);
+
+    // Truncated E4D v1 anchor template length must fail cleanly.
+    let mut bad_bin = b"E4D\x01".to_vec();
+    // Header frame (tag=0)
+    let hdr = br#"{"type":"mccr.header","elapsed_s":0.0}"#;
+    bad_bin.push(0);
+    bad_bin.push(hdr.len() as u8);
+    bad_bin.extend_from_slice(hdr);
+    // Anchor frame (tag=1) whose inner template length exceeds body size
+    bad_bin.push(1);
+    bad_bin.push(2); // body len = 2
+    bad_bin.push(50); // tpl_len = 50 > 2
+    bad_bin.push(0);
+    assert!(Recording::load_from_bytes(&bad_bin, 1024 * 1024).is_err());
 }

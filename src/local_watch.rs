@@ -10,6 +10,10 @@ use tracing::debug;
 
 use crate::config::LocalWatchConfig;
 
+const MAX_CLAIMED_ENTRIES: usize = 4_096;
+const MAX_CLIP_LINKS_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_MAX_WATCH_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Matches incoming stock Dink webhooks (which only carry `payload_json` + screenshot PNG)
 /// against newly written `.e4d` clips in RuneLite's local `3d-recorder` (Embertide) folder.
 pub struct LocalClipMatcher {
@@ -18,6 +22,7 @@ pub struct LocalClipMatcher {
     lookback_duration: Duration,
     clips_only: bool,
     max_file_bytes: usize,
+    max_decompressed_bytes: u64,
     claimed: Mutex<HashMap<PathBuf, SystemTime>>,
 }
 
@@ -28,7 +33,11 @@ struct DinkHints {
 }
 
 impl LocalClipMatcher {
-    pub fn from_config(cfg: &LocalWatchConfig, max_file_bytes: usize) -> Option<Self> {
+    pub fn from_config(
+        cfg: &LocalWatchConfig,
+        max_file_bytes: usize,
+        max_decompressed_bytes: u64,
+    ) -> Option<Self> {
         let dir = cfg
             .dir
             .as_deref()
@@ -40,6 +49,7 @@ impl LocalClipMatcher {
             Duration::from_secs(cfg.lookback_secs),
             cfg.clips_only,
             max_file_bytes,
+            max_decompressed_bytes,
         ))
     }
 
@@ -49,6 +59,7 @@ impl LocalClipMatcher {
         lookback_duration: Duration,
         clips_only: bool,
         max_file_bytes: usize,
+        max_decompressed_bytes: u64,
     ) -> Self {
         Self {
             dir,
@@ -56,6 +67,7 @@ impl LocalClipMatcher {
             lookback_duration,
             clips_only,
             max_file_bytes,
+            max_decompressed_bytes: max_decompressed_bytes.max(64 * 1024),
             claimed: Mutex::new(HashMap::new()),
         }
     }
@@ -119,7 +131,7 @@ impl LocalClipMatcher {
         let now = SystemTime::now();
 
         let claimed_snapshot: HashMap<PathBuf, SystemTime> = {
-            let mut map = self.claimed.lock().unwrap();
+            let mut map = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
             // Prune stale claim records older than 1 hour so memory stays bounded.
             map.retain(|_, ts| {
                 now.duration_since(*ts)
@@ -193,7 +205,7 @@ impl LocalClipMatcher {
             if bytes.is_empty() || bytes.len() > self.max_file_bytes {
                 continue;
             }
-            if !is_complete_e4d_payload(&bytes) {
+            if !is_complete_e4d_payload_with_limit(&bytes, self.max_decompressed_bytes) {
                 debug!(
                     clip = %path.display(),
                     "skipping incomplete .e4d file during local watch poll"
@@ -201,9 +213,18 @@ impl LocalClipMatcher {
                 continue;
             }
 
-            let mut map = self.claimed.lock().unwrap();
+            let mut map = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
             if map.contains_key(&path) {
                 continue;
+            }
+            if map.len() >= MAX_CLAIMED_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
             }
             map.insert(path.clone(), SystemTime::now());
             return Some((path, bytes));
@@ -276,11 +297,15 @@ fn extract_dink_hints(payload_json: Option<&str>) -> DinkHints {
 ///   (`45 34 44 01`) containers.
 /// - Plain uncompressed `.e4d` files (JSON Lines or raw `E4D\x01`) are also accepted.
 pub fn is_complete_e4d_payload(bytes: &[u8]) -> bool {
+    is_complete_e4d_payload_with_limit(bytes, DEFAULT_MAX_WATCH_DECOMPRESSED_BYTES)
+}
+
+pub fn is_complete_e4d_payload_with_limit(bytes: &[u8], max_decompressed_bytes: u64) -> bool {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         let mut dec = GzDecoder::new(bytes);
         let mut buf = [0u8; 8192];
         let mut head = Vec::with_capacity(16);
-        let mut total = 0usize;
+        let mut total = 0u64;
         let mut valid_magic = false;
         loop {
             match dec.read(&mut buf) {
@@ -303,8 +328,8 @@ pub fn is_complete_e4d_payload(bytes: &[u8]) -> bool {
                             }
                         }
                     }
-                    total += n;
-                    if total > 128 * 1024 * 1024 {
+                    total = total.saturating_add(n as u64);
+                    if total > max_decompressed_bytes {
                         return false;
                     }
                 }
@@ -312,14 +337,13 @@ pub fn is_complete_e4d_payload(bytes: &[u8]) -> bool {
             }
         }
     }
+    if bytes.len() as u64 > max_decompressed_bytes {
+        return false;
+    }
     if bytes.len() >= 16 && &bytes[..4] == b"E4D\x01" {
         return true;
     }
-    let trimmed = bytes
-        .iter()
-        .copied()
-        .skip_while(|b| b.is_ascii_whitespace())
-        .next();
+    let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
     trimmed == Some(b'{') && bytes.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'}')
 }
 
@@ -334,6 +358,10 @@ pub fn lookup_embertide_share_url(watch_dir: &Path, clip_filename: &str) -> Opti
         return None;
     }
     let links_path = watch_dir.join("clip-links.json");
+    let meta = fs::metadata(&links_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CLIP_LINKS_BYTES {
+        return None;
+    }
     let raw = fs::read_to_string(&links_path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let links = val.get("links")?.as_array()?;
@@ -401,7 +429,7 @@ pub fn sanitize_public_embertide_url(raw: &str) -> Option<String> {
     if parsed.scheme() != "https" {
         return None;
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();

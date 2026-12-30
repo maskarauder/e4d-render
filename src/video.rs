@@ -1,12 +1,48 @@
 use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::thread::JoinHandle;
+
+const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+
+/// Guard relative paths beginning with `-` so FFmpeg never misinterprets a filename as an option.
+fn sanitize_ffmpeg_path(path: &Path) -> Cow<'_, Path> {
+    if path.is_relative() {
+        if let Some(s) = path.to_str() {
+            if s.starts_with('-') {
+                return Cow::Owned(PathBuf::from(format!("./{}", s)));
+            }
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                    if rem > 0 {
+                        captured.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+        captured
+    })
+}
 
 pub struct VideoEncoder {
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
 }
 
 impl VideoEncoder {
@@ -24,6 +60,14 @@ impl VideoEncoder {
         voice_audio: Option<&Path>,
         low_priority: bool,
     ) -> Result<Self> {
+        if width == 0 || height == 0 || fps == 0 {
+            bail!("invalid video encoder parameters: {}x{}@{}fps", width, height, fps);
+        }
+        let frame_bytes = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .context("video frame buffer size overflow")?;
+
         if let Some(parent) = output.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -50,8 +94,8 @@ impl VideoEncoder {
 
         match (game_audio_wav, voice_audio) {
             (Some(game), Some(voice)) => {
-                cmd.arg("-i").arg(game);
-                cmd.arg("-i").arg(voice);
+                cmd.arg("-i").arg(sanitize_ffmpeg_path(game).as_ref());
+                cmd.arg("-i").arg(sanitize_ffmpeg_path(voice).as_ref());
                 cmd.args([
                     "-filter_complex",
                     "[1:a]volume=0.55[g];[2:a]volume=1.0[v];[g][v]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]",
@@ -70,7 +114,7 @@ impl VideoEncoder {
                 ]);
             }
             (Some(game), None) => {
-                cmd.arg("-i").arg(game);
+                cmd.arg("-i").arg(sanitize_ffmpeg_path(game).as_ref());
                 cmd.args([
                     "-map",
                     "0:v",
@@ -88,7 +132,7 @@ impl VideoEncoder {
                 ]);
             }
             (None, Some(voice)) => {
-                cmd.arg("-i").arg(voice);
+                cmd.arg("-i").arg(sanitize_ffmpeg_path(voice).as_ref());
                 cmd.args([
                     "-map",
                     "0:v",
@@ -123,7 +167,7 @@ impl VideoEncoder {
         if let Some(t) = threads {
             cmd.args(["-threads", &t.to_string()]);
         }
-        cmd.arg(output)
+        cmd.arg(sanitize_ffmpeg_path(output).as_ref())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -135,10 +179,14 @@ impl VideoEncoder {
             .stdin
             .take()
             .context("capturing ffmpeg stdin pipe")?;
+        // Drain stderr continuously on a tiny background thread so FFmpeg can never
+        // deadlock if stderr warnings exceed the OS pipe buffer mid-encode.
+        let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
 
         Ok(Self {
             child: Some(child),
-            stdin: Some(BufWriter::with_capacity(width * height * 3, stdin)),
+            stdin: Some(BufWriter::with_capacity(frame_bytes, stdin)),
+            stderr_thread,
         })
     }
 
@@ -153,32 +201,40 @@ impl VideoEncoder {
         if let Some(mut w) = self.stdin.take() {
             w.flush().context("flushing ffmpeg stdin")?;
         }
-        if let Some(child) = self.child.take() {
-            let out = child.wait_with_output().context("waiting for ffmpeg")?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                bail!("ffmpeg exited with {}: {}", out.status, err.trim());
+        if let Some(mut child) = self.child.take() {
+            let status = child.wait().context("waiting for ffmpeg")?;
+            let stderr_bytes = self
+                .stderr_thread
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                let err = String::from_utf8_lossy(&stderr_bytes);
+                bail!("ffmpeg exited with {}: {}", status, err.trim());
             }
         }
         Ok(())
     }
 
     pub fn abort(mut self) {
+        self.cleanup_child();
+    }
+
+    fn cleanup_child(&mut self) {
         drop(self.stdin.take());
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
         }
     }
 }
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.cleanup_child();
     }
 }
 
@@ -208,6 +264,13 @@ pub fn decode_thumbnail_rgb24(
     height: usize,
     low_priority: bool,
 ) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        bail!("invalid thumbnail target dimensions {}x{}", width, height);
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .context("thumbnail RGB buffer size overflow")?;
     let filter = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0e0e10",
         w = width,
@@ -222,7 +285,7 @@ pub fn decode_thumbnail_rgb24(
             "error",
             "-i",
         ])
-        .arg(image_path)
+        .arg(sanitize_ffmpeg_path(image_path).as_ref())
         .args([
             "-frames:v",
             "1",
@@ -244,7 +307,6 @@ pub fn decode_thumbnail_rgb24(
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("ffmpeg thumbnail decode failed ({}): {}", out.status, err.trim());
     }
-    let expected = width * height * 3;
     if out.stdout.len() < expected {
         bail!(
             "decoded thumbnail buffer too small: got {} bytes, expected {}",

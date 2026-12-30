@@ -19,7 +19,7 @@ pub struct RenderJob {
     pub screenshot: Option<AttachmentFile>,
     pub voice_audio: Option<AttachmentFile>,
     pub e4d_bytes: Vec<u8>,
-    /// Original `.e4d` filename (used to look up `clip-links.json` Embertide share URLs and name attached `.e4d` files).
+    /// Original `.e4d` filename (used to look up `clip-links.json` Embertide share URLs).
     pub e4d_filename: Option<String>,
     pub overrides: RequestRenderOverrides,
 }
@@ -140,8 +140,8 @@ pub struct JobQueueReceiver {
 
 #[derive(Debug)]
 pub enum EnqueueError {
-    Full(RenderJob),
-    Closed(RenderJob),
+    Full(Box<RenderJob>),
+    Closed(Box<RenderJob>),
 }
 
 pub fn create_local_queue(capacity: usize) -> (JobQueueSender, JobQueueReceiver) {
@@ -167,7 +167,7 @@ impl JobQueueSender {
 
     pub fn try_enqueue(&self, job: RenderJob) -> Result<(), EnqueueError> {
         if !self.metrics.is_accepting() {
-            return Err(EnqueueError::Closed(job));
+            return Err(EnqueueError::Closed(Box::new(job)));
         }
         match self.tx.try_send(job) {
             Ok(()) => {
@@ -175,8 +175,10 @@ impl JobQueueSender {
                 self.metrics.enqueued_total.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Full(job)) => Err(EnqueueError::Full(job)),
-            Err(mpsc::error::TrySendError::Closed(job)) => Err(EnqueueError::Closed(job)),
+            Err(mpsc::error::TrySendError::Full(job)) => Err(EnqueueError::Full(Box::new(job))),
+            Err(mpsc::error::TrySendError::Closed(job)) => {
+                Err(EnqueueError::Closed(Box::new(job)))
+            }
         }
     }
 

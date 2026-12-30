@@ -240,9 +240,17 @@ async fn end_to_end_webhook_relay_passthrough_fallback_and_real_render() {
 
     // 2. Start real e4d-render relay server + worker pool
     let route_token = generate_route_token();
-    let mut cfg = ServiceConfig::default();
-    cfg.allow_insecure_upstream = true;
-    cfg.cache_dir = ".e4d-cache".into();
+    let mut cfg = ServiceConfig {
+        allow_insecure_upstream: true,
+        cache_dir: ".e4d-cache".into(),
+        routes: vec![RouteConfig {
+            id: "test-clan".into(),
+            token_sha256: hash_token_hex(&route_token),
+            discord_webhook_url: format!("http://{}/mock-webhook", mock_addr),
+            render: None,
+        }],
+        ..ServiceConfig::default()
+    };
     cfg.worker.concurrency = 1;
     cfg.worker.max_queue = 8;
     cfg.worker.render_threads = 2;
@@ -250,24 +258,18 @@ async fn end_to_end_webhook_relay_passthrough_fallback_and_real_render() {
     cfg.defaults.height = 504;
     cfg.defaults.fps = 24;
     cfg.defaults.max_duration_s = 3.0;
-    cfg.routes.push(RouteConfig {
-        id: "test-clan".into(),
-        token_sha256: hash_token_hex(&route_token),
-        discord_webhook_url: format!("http://{}/mock-webhook", mock_addr),
-        render: None,
-    });
     cfg.validate().unwrap();
 
     let cfg_arc = Arc::new(cfg);
     let (q_tx, q_rx) = create_local_queue(cfg_arc.worker.max_queue);
     let discord = Arc::new(DiscordClient::new().unwrap());
     let _workers = WorkerPool::spawn(Arc::clone(&cfg_arc), q_rx, Arc::clone(&discord));
-    let app = build_router(Arc::new(AppState {
-        cfg: cfg_arc,
-        queue: q_tx.clone(),
+    let app = build_router(Arc::new(AppState::new(
+        cfg_arc,
+        q_tx.clone(),
         discord,
-        local_watcher: None,
-    }));
+        None,
+    )));
 
     let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = relay_listener.local_addr().unwrap();
@@ -557,9 +559,23 @@ async fn local_watch_auto_pairs_delayed_clip_and_falls_back_when_none() {
 
     // Relay server with local_watch enabled (2s wait window for fast tests)
     let route_token = generate_route_token();
-    let mut cfg = ServiceConfig::default();
-    cfg.allow_insecure_upstream = true;
-    cfg.cache_dir = ".e4d-cache".into();
+    let mut cfg = ServiceConfig {
+        allow_insecure_upstream: true,
+        cache_dir: ".e4d-cache".into(),
+        local_watch: LocalWatchConfig {
+            dir: Some(watch_dir.to_string_lossy().to_string()),
+            wait_secs: 2,
+            lookback_secs: 5,
+            clips_only: true,
+        },
+        routes: vec![RouteConfig {
+            id: "local-runelite".into(),
+            token_sha256: hash_token_hex(&route_token),
+            discord_webhook_url: format!("http://{}/mock-webhook", mock_addr),
+            render: None,
+        }],
+        ..ServiceConfig::default()
+    };
     cfg.worker.concurrency = 1;
     cfg.worker.max_queue = 4;
     cfg.worker.render_threads = 2;
@@ -569,34 +585,25 @@ async fn local_watch_auto_pairs_delayed_clip_and_falls_back_when_none() {
     cfg.defaults.height = 334;
     cfg.defaults.fps = 24;
     cfg.defaults.max_duration_s = 1.5;
-    cfg.local_watch = LocalWatchConfig {
-        dir: Some(watch_dir.to_string_lossy().to_string()),
-        wait_secs: 2,
-        lookback_secs: 5,
-        clips_only: true,
-    };
-    cfg.routes.push(RouteConfig {
-        id: "local-runelite".into(),
-        token_sha256: hash_token_hex(&route_token),
-        discord_webhook_url: format!("http://{}/mock-webhook", mock_addr),
-        render: None,
-    });
     cfg.validate().unwrap();
 
     let cfg_arc = Arc::new(cfg);
     let (q_tx, q_rx) = create_local_queue(cfg_arc.worker.max_queue);
     let discord = Arc::new(DiscordClient::new().unwrap());
-    let watcher =
-        LocalClipMatcher::from_config(&cfg_arc.local_watch, cfg_arc.worker.max_e4d_compressed_bytes)
-            .map(Arc::new);
+    let watcher = LocalClipMatcher::from_config(
+        &cfg_arc.local_watch,
+        cfg_arc.worker.max_e4d_compressed_bytes,
+        cfg_arc.worker.max_e4d_decompressed_bytes,
+    )
+    .map(Arc::new);
     assert!(watcher.is_some());
     let _workers = WorkerPool::spawn(Arc::clone(&cfg_arc), q_rx, Arc::clone(&discord));
-    let app = build_router(Arc::new(AppState {
-        cfg: cfg_arc,
-        queue: q_tx.clone(),
+    let app = build_router(Arc::new(AppState::new(
+        cfg_arc,
+        q_tx.clone(),
         discord,
-        local_watcher: watcher,
-    }));
+        watcher,
+    )));
     let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = relay_listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -880,4 +887,69 @@ fn embertide_clip_links_lookup_sanitizes_and_skips_expired() {
         Some("https://www.embertide.gg/watch/?share=abc".into())
     );
     assert!(sanitize_public_embertide_url("http://embertide.gg/watch/?share=abc").is_none());
+    assert!(sanitize_public_embertide_url("https://embertide.gg:8443/watch/?share=abc").is_none());
+}
+
+#[test]
+fn local_watch_completeness_respects_decompression_limit() {
+    use e4d_render::local_watch::is_complete_e4d_payload_with_limit;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut big = String::from("{\"type\":\"mccr.header\",\"pad\":\"");
+    big.push_str(&"a".repeat(200_000));
+    big.push_str("\"}\n");
+    enc.write_all(big.as_bytes()).unwrap();
+    let gz = enc.finish().unwrap();
+
+    assert!(is_complete_e4d_payload_with_limit(&gz, 512 * 1024));
+    assert!(!is_complete_e4d_payload_with_limit(&gz, 64 * 1024));
+}
+
+#[tokio::test]
+async fn relay_returns_429_when_background_task_semaphore_is_saturated() {
+    let route_token = generate_route_token();
+    let cfg = ServiceConfig {
+        allow_insecure_upstream: true,
+        cache_dir: ".e4d-cache".into(),
+        routes: vec![RouteConfig {
+            id: "sem-test".into(),
+            token_sha256: hash_token_hex(&route_token),
+            discord_webhook_url: "http://127.0.0.1:9/unreachable".into(),
+            render: None,
+        }],
+        ..ServiceConfig::default()
+    };
+    cfg.validate().unwrap();
+
+    let cfg_arc = Arc::new(cfg);
+    let (q_tx, _q_rx) = create_local_queue(cfg_arc.worker.max_queue);
+    let discord = Arc::new(DiscordClient::new().unwrap());
+    let state = Arc::new(AppState::new(cfg_arc, q_tx, discord, None));
+    // Acquire all background permits to simulate saturation.
+    let total = state.bg_semaphore.available_permits();
+    let _held = state
+        .bg_semaphore
+        .clone()
+        .acquire_many_owned(total as u32)
+        .await
+        .unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/dink/{}", addr, route_token))
+        .json(&json!({"content": "burst"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
 }

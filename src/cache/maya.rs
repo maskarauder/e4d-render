@@ -220,6 +220,7 @@ impl Quat {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         Self {
             x: self.z * rhs.y + self.w * rhs.x + self.x * rhs.w - rhs.z * self.y,
@@ -587,8 +588,8 @@ impl MayaAnimDef {
 
         // 3. Final skinning matrices: inv_global_bind * global_pose
         let mut skins = Vec::with_capacity(n);
-        for i in 0..n {
-            skins.push(skel.bones[i].inv_global_bind[tidx].mul(&globals[i]));
+        for (bone, global) in skel.bones.iter().zip(&globals) {
+            skins.push(bone.inv_global_bind[tidx].mul(global));
         }
         skins
     }

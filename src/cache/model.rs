@@ -254,9 +254,7 @@ impl ModelData {
     ) {
         if full_recolor >= 0 {
             let v = full_recolor as i16;
-            for c in &mut self.face_colors {
-                *c = v;
-            }
+            self.face_colors.fill(v);
         }
         for (&f, &t) in recolor_from.iter().zip(recolor_to.iter()) {
             self.recolor(f, t);
@@ -546,7 +544,7 @@ impl ModelData {
         if let Some(ref anim_alphas) = anim.face_transparencies {
             let static_alphas = self.face_transparencies.as_deref();
             let mut kept = Vec::with_capacity(lit.faces.len());
-            for (mut face, orig_i) in lit.faces.into_iter().zip(orig_faces.into_iter()) {
+            for (mut face, orig_i) in lit.faces.into_iter().zip(orig_faces) {
                 let was_static_shadow = static_alphas
                     .and_then(|s| s.get(orig_i).copied())
                     .unwrap_or(0)
@@ -567,6 +565,7 @@ impl ModelData {
     }
 
     /// Exact OSRS Gouraud & flat lighting matching RuneLite `ItemSpriteFactory.light`.
+    #[allow(clippy::too_many_arguments)]
     pub fn light<F>(
         &self,
         ambient: i32,

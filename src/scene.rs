@@ -93,23 +93,29 @@ impl Default for CameraConfig {
     }
 }
 
+type SceneryMeshCache = Mutex<HashMap<(u32, i32, i32), Option<Arc<LitModel>>>>;
+type AnimSceneryMeshCache = Mutex<HashMap<(u32, i32, i32, i32, i32), Option<Arc<LitModel>>>>;
+type NpcBaseCache = Mutex<HashMap<u32, Option<Arc<(ModelData, i32, i32)>>>>;
+type SpotAnimMeshCache = Mutex<HashMap<(u32, i32), Option<Arc<LitModel>>>>;
+type FrameTextureMap = HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>>;
+
 pub struct SceneRenderer<'a> {
     pub rec: &'a Recording,
     pub assets: &'a AssetStore,
     pub palette: Vec<[u8; 3]>,
     terrain_by_scene: Vec<[Vec<WorldTri>; 4]>,
     /// `(obj_id, obj_type, orientation)` -> pre-lit static scenery mesh
-    scenery_cache: Mutex<HashMap<(u32, i32, i32), Option<Arc<LitModel>>>>,
+    scenery_cache: SceneryMeshCache,
     /// `(obj_id, obj_type, orientation, anim_id, frame_key)` -> pre-lit animated scenery mesh (e.g. boat sails/hooks, windmills)
-    anim_scenery_cache: Mutex<HashMap<(u32, i32, i32, i32, i32), Option<Arc<LitModel>>>>,
+    anim_scenery_cache: AnimSceneryMeshCache,
     /// Active scenery objects per scene grouped for fast per-frame iteration
     scenery_by_scene: Vec<Vec<Vec<SceneryEvent>>>,
     /// Base un-animated NPC models by `npc_id`
-    npc_base_cache: Mutex<HashMap<u32, Option<Arc<(ModelData, i32, i32)>>>>,
+    npc_base_cache: NpcBaseCache,
     /// Base un-animated player models by appearance key
     player_base_cache: Mutex<HashMap<String, Option<Arc<ModelData>>>>,
     /// Lit spotanim models by `(graphic_id, frame_key)`
-    spotanim_cache: Mutex<HashMap<(u32, i32), Option<Arc<LitModel>>>>,
+    spotanim_cache: SpotAnimMeshCache,
     /// Lit ground item models by `item_id`
     ground_item_cache: Mutex<HashMap<u32, Option<Arc<LitModel>>>>,
     pub sky_rgb: [u8; 3],
@@ -627,11 +633,9 @@ impl<'a> SceneRenderer<'a> {
 
         // Per-frame texture cache (avoids mutex contention across rayon worker threads and
         // precomputes animated UV scroll offsets once per texture per frame).
-        let mut frame_textures: HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>> =
-            HashMap::new();
-        let resolve_tex = |tex_id: i16,
-                           cache: &mut HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>>|
-         -> Option<(Arc<TexturePixels>, f32, f32)> {
+        let mut frame_textures: FrameTextureMap = HashMap::new();
+        let resolve_tex =
+            |tex_id: i16, cache: &mut FrameTextureMap| -> Option<(Arc<TexturePixels>, f32, f32)> {
             if tex_id < 0 {
                 return None;
             }
@@ -676,8 +680,8 @@ impl<'a> SceneRenderer<'a> {
         };
 
         // 1. Terrain triangles (only logical planes <= player_plane; bridges on physical plane 1 live in plane 0)
-        for p in 0..=(player_plane as usize) {
-            for tri in &terrain_by_plane[p] {
+        for plane_tris in terrain_by_plane.iter().take(player_plane as usize + 1) {
+            for tri in plane_tris {
                 let dx = tri.v0[0] - focus_x;
                 let dz = tri.v0[2] - focus_z;
                 if dx * dx + dz * dz > cull_radius_sq {
@@ -1866,7 +1870,8 @@ impl<'a> SceneRenderer<'a> {
                     rem_cycles -= len;
                     if idx + 1 < n {
                         idx += 1;
-                    } else if let Some(step) = loop_back {
+                    } else {
+                        let step = loop_back?;
                         let loop_start = n - step;
                         let loop_cycles: u64 = (loop_start..n)
                             .map(|k| s.frame_lengths.get(k).copied().unwrap_or(2).max(1) as u64)
@@ -1874,8 +1879,6 @@ impl<'a> SceneRenderer<'a> {
                             .max(1);
                         rem_cycles %= loop_cycles;
                         idx = loop_start;
-                    } else {
-                        return None;
                     }
                 }
                 (idx as i32, Some(SceneryAnim::Classic(s.frame_ids[idx])))
@@ -2151,7 +2154,7 @@ fn submit_lit_model(
     cam: &Camera,
     fb: &mut FrameBuffer,
     transparent: &mut Vec<(f32, WorldTri)>,
-    frame_textures: &mut HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>>,
+    frame_textures: &mut FrameTextureMap,
     assets: &AssetStore,
     t: f64,
     fog_start: f32,
@@ -2186,7 +2189,7 @@ fn submit_lit_model_pitched(
     cam: &Camera,
     fb: &mut FrameBuffer,
     transparent: &mut Vec<(f32, WorldTri)>,
-    frame_textures: &mut HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>>,
+    frame_textures: &mut FrameTextureMap,
     assets: &AssetStore,
     t: f64,
     fog_start: f32,
