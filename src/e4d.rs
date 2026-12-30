@@ -739,11 +739,11 @@ impl BinaryMotionDecoder {
             }
 
             let actor = &mut self.actors[actor_idx];
-            for j in 0..7 {
+            for (j, slot) in actor.values.iter_mut().enumerate() {
                 if (mask & (1 << j)) != 0 {
                     let bits = read_leb128_u32_slice(bytes, &mut cur)?;
                     let delta = zigzag_decode_i32(bits);
-                    actor.values[j] = actor.values[j]
+                    *slot = slot
                         .checked_add(delta)
                         .ok_or_else(|| anyhow::anyhow!("binary motion field overflow"))?;
                 }
