@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "e4d-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
