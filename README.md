@@ -93,8 +93,9 @@ http://127.0.0.1:8092/v1/dink/<your-route-token>
 
 1. **Dink → Primary Webhook URLs:** Paste your `http://127.0.0.1:8092/v1/dink/<your-route-token>` URL.
    - *Tip:* For Dink event types that never save a 3D clip (e.g., Bank Value or Metadata overrides), append `?watch=0` so they forward to Discord immediately without waiting for the clip flush window.
-2. **3D Replay Recorder:** Enable your desired **Auto-clip** triggers (Level Up, Death, Loot, etc.).
-   - *1-click 3D Replay links on Embertide:* Enable **"Share every clip"** in `3D Replay Recorder`. `e4d-render` reads the public share link from `clip-links.json` (stripping any private `key`/`claim` and never exposing `owner_key`) and embeds a clickable **Watch in 3D on Embertide** link alongside the MP4.
+2. **3D Replay Recorder (`0.10.0+`):** Turn on **Always clip → Clip Dink notifications** (automatically clips every supported Dink gameplay event — loot, levels, deaths, pets, quests, clues, Slayer, Combat Achievements, etc. — or enable individual Auto-clip triggers).
+   - *1-click 3D Replay links on Embertide:* Enable **"Upload every clip"** (or **"Share every clip"**) in `3D Replay Recorder`. `e4d-render` reads the public share link (`https://embertide.gg/r/...`) from `clip-links.json` (stripping any private `key`/`claim` and never exposing `owner_key`) and embeds a clickable **Watch in 3D on Embertide** link alongside the MP4.
+   - Custom relative recording subfolders configured in `3D Replay Recorder` (`recording-folder.txt`) are followed automatically.
 
 Trigger any Dink event in-game and your Discord channel will receive the Dink embed with an inline playable MP4!
 
@@ -113,7 +114,7 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 | `embertide_link` | `0` / `1` | Inject 1-click Embertide 3D link from `clip-links.json` (default `1`) |
 | `hud` | `0` / `1` | Show/hide OSRS HUD widgets (default `1`) |
 | `audio` | `0` / `1` | Enable/disable synthesized OSRS game SFX (default `1`) |
-| `voice` | `0` / `1` | Include/exclude recorded `osrs.microphone` voice audio (default `1`) |
+| `voice` | `0` / `1` | Include/exclude legacy `osrs.microphone` tracks in older clips (default `1`) |
 
 ---
 
@@ -129,7 +130,7 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
   - Classic vertex/bone animations (`tt == 0..3`), face alpha animations (`tt == 5`, e.g., level-up fireworks), Maya skeletal animations (`Animaya`), model face-priority z-biasing, and Index 9 perspective-correct UV textures with scrolling lava/rivers/currents.
 - **Live OSRS HUD & Audio (`src/hud.rs`, `src/audio.rs`):**
   - Authentic OpenRS2 prayer/PK headicons, `multihitsplats`, bitmap fonts, 3D inventory item icon projection, and edge-anchored `osrs.widgets` HUD (compass, minimap, orbs, XP drops, inventory/prayer panels, chatbox, boss HP bar, and click markers).
-  - Jagex Index 4 procedural SFX synthesizer plus optional embedded 16 kHz microphone (`osrs.microphone`) or sidecar voice audio mixing.
+  - Jagex Index 4 procedural SFX synthesizer plus optional legacy `osrs.microphone` tracks or external `--voice` sidecar audio mixing.
 - **Security & Resource Hardening (`src/server.rs`, `src/discord.rs`, `src/video.rs`):**
   - Constant-time SHA-256 route-token authentication, strict Discord webhook URL allowlist (SSRF-proof, redirects disabled), private `0600` config/token permissions on Unix, and bounded concurrency, multipart field, decompression, and rate-limit budgets.
   - Immediate `202 Accepted` async queueing so Dink never times out, per-webhook `429 Retry-After` pacing, tail-trimmed clip duration (preserving deaths/drops at the end), and adaptive H.264/AAC encoding targeting Discord's 10 MB webhook cap.

@@ -886,6 +886,10 @@ fn embertide_clip_links_lookup_sanitizes_and_skips_expired() {
         sanitize_public_embertide_url("https://www.embertide.gg/watch/?share=abc"),
         Some("https://www.embertide.gg/watch/?share=abc".into())
     );
+    assert_eq!(
+        sanitize_public_embertide_url("https://embertide.gg/r/sAbCdEfGhIjKlMnOpQrStUvWxYz012345"),
+        Some("https://embertide.gg/r/sAbCdEfGhIjKlMnOpQrStUvWxYz012345".into())
+    );
     assert!(sanitize_public_embertide_url("http://embertide.gg/watch/?share=abc").is_none());
     assert!(sanitize_public_embertide_url("https://embertide.gg:8443/watch/?share=abc").is_none());
 }
@@ -996,4 +1000,54 @@ fn autostart_generators_escape_paths_and_reject_unsafe_chars() {
     // Control chars or embedded quotes must be rejected to prevent command/XML injection.
     assert!(build_windows_run_command(Path::new("bad\"path.exe"), None).is_err());
     assert!(build_windows_run_command(Path::new("bad\npath.exe"), None).is_err());
+}
+
+#[tokio::test]
+async fn local_watch_follows_recording_folder_txt_and_matches_clip_dink() {
+    use e4d_render::local_watch::resolve_recording_subfolder;
+
+    let root = std::env::temp_dir().join(format!(
+        "e4d-subfolder-test-{}",
+        e4d_render::queue::RenderJob::generate_id()
+    ));
+    let sub = root.join("clips").join("dink");
+    std::fs::create_dir_all(&sub).unwrap();
+    let _guard = TempDirGuard(root.clone());
+
+    // Traversal and absolute paths must be rejected.
+    for bad in ["../outside", "clips/../outside", "clips/./dink", r"clips\dink", "C:/evil", "/etc"] {
+        std::fs::write(root.join("recording-folder.txt"), bad).unwrap();
+        assert!(
+            resolve_recording_subfolder(&root).is_none(),
+            "expected '{}' to be rejected",
+            bad
+        );
+    }
+
+    // Valid relative subfolder resolves cleanly and LocalClipMatcher pairs `-clip-dink-` files inside it.
+    std::fs::write(root.join("recording-folder.txt"), "clips/dink\n").unwrap();
+    assert_eq!(resolve_recording_subfolder(&root), Some(sub.clone()));
+
+    let clip_path = sub.join("osrs-20261230-1615-maskarauder-clip-dink-abcd1234.e4d");
+    std::fs::write(
+        &clip_path,
+        b"{\"type\":\"mccr.header\",\"elapsed_s\":0.0}\n",
+    )
+    .unwrap();
+
+    let matcher = LocalClipMatcher::new(
+        root.clone(),
+        Duration::from_millis(400),
+        Duration::from_secs(10),
+        true,
+        5 * 1024 * 1024,
+        32 * 1024 * 1024,
+    );
+    let payload = json!({"type": "COMBAT_ACHIEVEMENT", "playerName": "Maskarauder"}).to_string();
+    let (matched_path, bytes) = matcher
+        .wait_for_matching_clip(Some(&payload))
+        .await
+        .expect("should find -clip-dink- inside recording-folder.txt subfolder");
+    assert_eq!(matched_path, clip_path);
+    assert!(!bytes.is_empty());
 }

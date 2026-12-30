@@ -127,7 +127,16 @@ impl LocalClipMatcher {
             return None;
         }
 
-        let entries = fs::read_dir(&self.dir).ok()?;
+        // Follow `3d-recorder` 0.10+'s optional `recording-folder.txt` relative subfolder
+        // (checking it first, then falling back to the root `3d-recorder` folder).
+        let mut scan_dirs = Vec::with_capacity(2);
+        if let Some(sub) = resolve_recording_subfolder(&self.dir) {
+            if sub.is_dir() {
+                scan_dirs.push(sub);
+            }
+        }
+        scan_dirs.push(self.dir.clone());
+
         let now = SystemTime::now();
 
         let claimed_snapshot: HashMap<PathBuf, SystemTime> = {
@@ -142,57 +151,62 @@ impl LocalClipMatcher {
         };
 
         let mut candidates: Vec<(i32, SystemTime, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if claimed_snapshot.contains_key(&path) {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        for dir in &scan_dirs {
+            let Ok(entries) = fs::read_dir(dir) else {
                 continue;
             };
-            let lower = fname.to_ascii_lowercase();
-            if !lower.ends_with(".e4d") || lower.starts_with('.') {
-                continue;
-            }
-            if self.clips_only && !lower.contains("-clip-") {
-                continue;
-            }
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if claimed_snapshot.contains_key(&path) {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                if !lower.ends_with(".e4d") || lower.starts_with('.') {
+                    continue;
+                }
+                if self.clips_only && !lower.contains("-clip-") {
+                    continue;
+                }
 
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let len = meta.len();
-            if len == 0 || len > self.max_file_bytes as u64 {
-                continue;
-            }
-            let Ok(modified) = meta.modified() else {
-                continue;
-            };
-            if modified < min_modified {
-                continue;
-            }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let len = meta.len();
+                if len == 0 || len > self.max_file_bytes as u64 {
+                    continue;
+                }
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                if modified < min_modified {
+                    continue;
+                }
 
-            let mut score = 0i32;
-            if !hints.player_slugs.is_empty()
-                && hints.player_slugs.iter().any(|slug| lower.contains(slug))
-            {
-                score += 4;
+                let mut score = 0i32;
+                if !hints.player_slugs.is_empty()
+                    && hints.player_slugs.iter().any(|slug| lower.contains(slug))
+                {
+                    score += 4;
+                }
+                if !hints.event_tags.is_empty()
+                    && hints
+                        .event_tags
+                        .iter()
+                        .any(|tag| lower.contains(&format!("-clip-{}", tag)))
+                {
+                    score += 2;
+                }
+                if modified >= arrived_at {
+                    score += 1;
+                }
+                candidates.push((score, modified, path));
             }
-            if !hints.event_tags.is_empty()
-                && hints
-                    .event_tags
-                    .iter()
-                    .any(|tag| lower.contains(&format!("-clip-{}", tag)))
-            {
-                score += 2;
-            }
-            if modified >= arrived_at {
-                score += 1;
-            }
-            candidates.push((score, modified, path));
         }
 
         // Prefer highest hint match score, then most recently modified.
@@ -234,6 +248,35 @@ impl LocalClipMatcher {
     }
 }
 
+/// Safely resolve `3d-recorder` 0.10+'s relative `recording-folder.txt` subfolder under `root`.
+/// Matches `RecordingFolders.resolve`: rejects absolute paths, backslashes, colons, `.` / `..`
+/// traversal segments, control characters, and files larger than 4 KiB.
+pub fn resolve_recording_subfolder(root: &Path) -> Option<PathBuf> {
+    let setting = root.join("recording-folder.txt");
+    let meta = fs::metadata(&setting).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 4096 {
+        return None;
+    }
+    let raw = fs::read_to_string(&setting).ok()?;
+    let rel = raw.trim_end_matches(['\r', '\n']);
+    if rel.is_empty()
+        || rel.len() > 4096
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        out.push(part);
+    }
+    Some(out)
+}
+
 /// Extract optional player-name slug and event-type tags from a Dink `payload_json` body.
 /// Used only as tie-breaking preferences when multiple clips exist in the same window.
 fn extract_dink_hints(payload_json: Option<&str>) -> DinkHints {
@@ -266,7 +309,8 @@ fn extract_dink_hints(payload_json: Option<&str>) -> DinkHints {
     }
 
     if let Some(ev_type) = val.get("type").and_then(|v| v.as_str()) {
-        match ev_type.trim().to_ascii_uppercase().as_str() {
+        let upper = ev_type.trim().to_ascii_uppercase();
+        match upper.as_str() {
             "DEATH" => hints.event_tags.push("death"),
             "LOOT" | "CLUE" => {
                 hints.event_tags.push("drop");
@@ -285,6 +329,13 @@ fn extract_dink_hints(payload_json: Option<&str>) -> DinkHints {
             }
             "CHAT" => hints.event_tags.push("chat"),
             _ => {}
+        }
+        // `3d-recorder` 0.10+ "Clip Dink notifications" saves gameplay triggers as `*-clip-dink-*.e4d`.
+        if !matches!(
+            upper.as_str(),
+            "" | "LOGIN" | "LOGOUT" | "BANK" | "TRADE" | "CHAT"
+        ) {
+            hints.event_tags.push("dink");
         }
     }
 
