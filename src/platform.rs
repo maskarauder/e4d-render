@@ -53,6 +53,33 @@ pub fn launched_in_own_console() -> bool {
     }
 }
 
+/// Hide the console window on Windows when launched directly at login (`quickstart --background`)
+/// in its own dedicated console window. Does nothing when invoked from an existing parent shell
+/// (PowerShell / cmd / Windows Terminal) or on non-Windows platforms.
+pub fn hide_own_console_window() {
+    #[cfg(windows)]
+    {
+        if !launched_in_own_console() {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd_show: i32) -> i32;
+        }
+        const SW_HIDE: i32 = 0;
+        unsafe {
+            let hwnd = GetConsoleWindow();
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
 /// Configure an external child process (`ffmpeg`) for quiet desktop execution:
 /// - On Windows, always hides console popups (`CREATE_NO_WINDOW`) and optionally sets
 ///   `BELOW_NORMAL_PRIORITY_CLASS`.

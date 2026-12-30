@@ -43,12 +43,17 @@ The compiled binary is written to `target/release/e4d-render` (`target\release\e
 
 On first launch, `quickstart` will:
 1. Ask for your Discord channel webhook URL (saved privately in `%APPDATA%\e4d-render\config.json` on Windows, `~/Library/Application Support/e4d-render/config.json` on macOS, or `~/.config/e4d-render/config.json` on Linux).
-2. Enable **Desktop Safety Mode** so rendering never interferes with RuneLite:
+2. Ask whether to **auto-start silently in the background when you sign in** (defaults to **Yes**; press `n` or pass `--no-autostart` to opt out).
+   - **Windows:** Registers a per-user Startup App (`HKCU\...\Run\e4d-render` — also toggleable in **Settings → Apps → Startup**) and hides its console window at login, logging to `%APPDATA%\e4d-render\e4d-render.log`.
+   - **macOS:** Installs a per-user LaunchAgent in `~/Library/LaunchAgents/`.
+   - **Linux:** Installs a `systemd --user` service (or XDG `~/.config/autostart/e4d-render.desktop`).
+   - Toggle anytime with `e4d-render autostart enable`, `e4d-render autostart disable`, or `e4d-render autostart status`.
+3. Enable **Desktop Safety Mode** so rendering never interferes with RuneLite:
    - Low OS process priority (`BELOW_NORMAL_PRIORITY_CLASS` + hidden FFmpeg console on Windows; `nice +15` on macOS/Linux) and `2` render threads (`0%` GPU usage).
    - Post-job heavy RAM cache trimming (~80 MiB idle RAM even when left running all day) with a 1 GiB disk cache cap.
    - Bounded job queue (`8`) with automatic PNG fallback if a render ever fails or times out.
-3. Auto-watch `~/.runelite/plugin-data/3d-recorder` for newly saved `-clip-*.e4d` files and pair them with incoming Dink notifications.
-4. Print a ready-to-paste local webhook URL:
+4. Auto-watch `~/.runelite/plugin-data/3d-recorder` for newly saved `-clip-*.e4d` files and pair them with incoming Dink notifications.
+5. Print a ready-to-paste local webhook URL:
    ```text
    http://127.0.0.1:8092/v1/dink/<your-route-token>
    ```
@@ -97,8 +102,13 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 ## CLI Reference
 
 ```sh
-# Interactive local desktop setup & relay (Windows / macOS / Linux)
+# Interactive local desktop setup & relay (Windows / macOS / Linux; pass --no-autostart to opt out)
 e4d-render quickstart
+
+# Manage login autostart anytime
+e4d-render autostart status
+e4d-render autostart enable
+e4d-render autostart disable
 
 # Inspect metadata, duration, scenes, actors, and audio tracks in a .e4d file
 e4d-render inspect clip.e4d

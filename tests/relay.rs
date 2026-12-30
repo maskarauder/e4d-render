@@ -953,3 +953,47 @@ async fn relay_returns_429_when_background_task_semaphore_is_saturated() {
         .unwrap();
     assert_eq!(resp.status(), 429);
 }
+
+#[test]
+fn autostart_generators_escape_paths_and_reject_unsafe_chars() {
+    use e4d_render::autostart::{
+        build_windows_run_command, render_linux_desktop_entry, render_linux_systemd_user_unit,
+        render_macos_launch_agent_plist,
+    };
+    use std::path::Path;
+
+    let exe = Path::new(r"C:\Program Files\e4d-render\e4d-render.exe");
+    let cfg = Path::new(r"C:\Users\Alice & Bob\AppData\Roaming\e4d-render\config.json");
+    let log = Path::new(r"/Users/Alice & Bob/Library/Logs/e4d-render.log");
+
+    let win = build_windows_run_command(exe, None).unwrap();
+    assert_eq!(
+        win,
+        r#""C:\Program Files\e4d-render\e4d-render.exe" quickstart --background"#
+    );
+    let win_cfg = build_windows_run_command(exe, Some(cfg)).unwrap();
+    assert!(win_cfg.contains("--config \"C:\\Users\\Alice & Bob\\AppData\\Roaming\\e4d-render\\config.json\""));
+
+    let plist = render_macos_launch_agent_plist(
+        Path::new("/Applications/e4d-render"),
+        Some(Path::new("/Users/A&B/config.json")),
+        log,
+    )
+    .unwrap();
+    assert!(plist.contains("io.github.maskarauder.e4d-render"));
+    assert!(plist.contains("<string>--background</string>"));
+    assert!(plist.contains("Alice &amp; Bob"));
+    assert!(plist.contains("/Users/A&amp;B/config.json"));
+
+    let unit = render_linux_systemd_user_unit(Path::new("/usr/local/bin/e4d-render"), None).unwrap();
+    assert!(unit.contains("ExecStart=\"/usr/local/bin/e4d-render\" quickstart --background"));
+    assert!(unit.contains("Restart=on-failure"));
+
+    let desktop = render_linux_desktop_entry(Path::new("/usr/local/bin/e4d-render"), None).unwrap();
+    assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+    assert!(desktop.contains("Terminal=false"));
+
+    // Control chars or embedded quotes must be rejected to prevent command/XML injection.
+    assert!(build_windows_run_command(Path::new("bad\"path.exe"), None).is_err());
+    assert!(build_windows_run_command(Path::new("bad\npath.exe"), None).is_err());
+}

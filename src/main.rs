@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use e4d_render::autostart::{autostart_status, disable_autostart, enable_autostart};
 use e4d_render::config::{
     generate_route_token, hash_token_hex, validate_discord_webhook_url, write_private_config,
     LocalWatchConfig, RouteConfig, ServiceConfig,
@@ -10,7 +12,7 @@ use e4d_render::config::{
 use e4d_render::e4d::Recording;
 use e4d_render::platform::{
     default_desktop_data_dir, default_runelite_clips_dir, discover_ffmpeg_binary,
-    ffmpeg_install_hint, launched_in_own_console, write_private_text_file,
+    ffmpeg_install_hint, hide_own_console_window, launched_in_own_console, write_private_text_file,
 };
 use e4d_render::scene::{CameraConfig, CameraMode};
 use e4d_render::worker::{check_cache_dir_writable, check_ffmpeg_available};
@@ -69,6 +71,16 @@ impl From<CliTrimMode> for TrimMode {
             CliTrimMode::AroundTrigger => TrimMode::AroundTrigger,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliAutostartAction {
+    /// Register e4d-render to start automatically in the background on login
+    Enable,
+    /// Remove login autostart registration and opt out in config.json
+    Disable,
+    /// Show current login autostart registration status
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -260,25 +272,35 @@ enum Commands {
         /// Create/show configuration and Dink URL, then exit without starting the HTTP server
         #[arg(long)]
         setup_only: bool,
+        /// Opt out of auto-starting e4d-render when you sign in to your PC
+        #[arg(long)]
+        no_autostart: bool,
+        /// Run quietly in the background (hides the console window at Windows login and logs to e4d-render.log)
+        #[arg(long)]
+        background: bool,
         /// Allow loopback HTTP upstream URLs (local testing only)
         #[arg(long)]
         allow_insecure_upstream: bool,
+    },
+    /// Enable, disable, or inspect automatic startup when you sign in to your PC
+    Autostart {
+        /// Action to perform (enable, disable, or status)
+        #[arg(value_enum)]
+        action: CliAutostartAction,
+        /// Optional path to private local config (defaults to per-user app data dir)
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
-        let res = run_quickstart(
-            None, None, None, None, false, None, None, None, false, false, false,
-        );
+        let res = run_quickstart(QuickstartArgs::default());
         if let Err(err) = res {
             if launched_in_own_console() {
                 eprintln!("\nError: {:#}\n", err);
-                let _ = write!(io::stderr(), "Press Enter to close...");
-                let _ = io::stderr().flush();
-                let mut _line = String::new();
-                let _ = io::stdin().read_line(&mut _line);
+                pause_own_console();
                 std::process::exit(1);
             }
             return Err(err);
@@ -604,9 +626,11 @@ fn main() -> Result<()> {
             threads,
             reset_token,
             setup_only,
+            no_autostart,
+            background,
             allow_insecure_upstream,
         } => {
-            run_quickstart(
+            run_quickstart(QuickstartArgs {
                 config,
                 discord_webhook,
                 port,
@@ -617,40 +641,122 @@ fn main() -> Result<()> {
                 threads,
                 reset_token,
                 setup_only,
+                no_autostart,
+                background,
                 allow_insecure_upstream,
-            )?;
+            })?;
+        }
+        Commands::Autostart { action, config } => {
+            run_autostart_cmd(action, config)?;
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_quickstart(
-    config_opt: Option<PathBuf>,
-    discord_webhook_opt: Option<String>,
-    port_opt: Option<u16>,
-    watch_dir_opt: Option<PathBuf>,
+#[derive(Default)]
+struct QuickstartArgs {
+    config: Option<PathBuf>,
+    discord_webhook: Option<String>,
+    port: Option<u16>,
+    watch_dir: Option<PathBuf>,
     no_watch: bool,
-    watch_wait_secs_opt: Option<u64>,
-    ffmpeg_opt: Option<String>,
-    threads_opt: Option<usize>,
+    watch_wait_secs: Option<u64>,
+    ffmpeg: Option<String>,
+    threads: Option<usize>,
     reset_token: bool,
     setup_only: bool,
+    no_autostart: bool,
+    background: bool,
     allow_insecure_upstream: bool,
-) -> Result<()> {
-    let config_path = config_opt.unwrap_or_else(|| default_desktop_data_dir().join("config.json"));
+}
+
+fn run_autostart_cmd(action: CliAutostartAction, config_opt: Option<PathBuf>) -> Result<()> {
+    let config_path = config_opt
+        .clone()
+        .unwrap_or_else(|| default_desktop_data_dir().join("config.json"));
+    match action {
+        CliAutostartAction::Enable => {
+            let exe = std::env::current_exe().context("resolving e4d-render executable path")?;
+            let st = enable_autostart(&exe, config_opt.as_deref())?;
+            if config_path.exists() {
+                if let Ok(mut cfg) = ServiceConfig::load(&config_path) {
+                    if cfg.autostart != Some(true) {
+                        cfg.autostart = Some(true);
+                        write_private_config(&config_path, &cfg, true)?;
+                    }
+                }
+            }
+            println!("Login autostart enabled.");
+            println!("  Location: {}", st.location);
+            if let Some(target) = st.target {
+                println!("  Command:  {}", target);
+            }
+        }
+        CliAutostartAction::Disable => {
+            disable_autostart()?;
+            if config_path.exists() {
+                if let Ok(mut cfg) = ServiceConfig::load(&config_path) {
+                    if cfg.autostart != Some(false) {
+                        cfg.autostart = Some(false);
+                        write_private_config(&config_path, &cfg, true)?;
+                    }
+                }
+            }
+            println!("Login autostart disabled (opted out).");
+        }
+        CliAutostartAction::Status => {
+            let st = autostart_status()?;
+            let cfg_pref = if config_path.exists() {
+                ServiceConfig::load(&config_path)
+                    .ok()
+                    .and_then(|c| c.autostart)
+            } else {
+                None
+            };
+            println!(
+                "Autostart: {}",
+                if st.enabled { "enabled" } else { "disabled" }
+            );
+            println!("Location:  {}", st.location);
+            if let Some(target) = st.target {
+                println!("Target:    {}", target);
+            }
+            println!(
+                "Config:    {}",
+                match cfg_pref {
+                    Some(true) => "opted in (auto-updates path on launch)",
+                    Some(false) => "opted out",
+                    None => "unset",
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_quickstart(args: QuickstartArgs) -> Result<()> {
+    if args.background {
+        hide_own_console_window();
+    }
+
+    let explicit_config = args.config.clone();
+    let config_path = args
+        .config
+        .unwrap_or_else(|| default_desktop_data_dir().join("config.json"));
     let data_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(default_desktop_data_dir);
     let url_file = data_dir.join("dink-url.txt");
+    let log_file = data_dir.join("e4d-render.log");
 
     let env_webhook = std::env::var("E4D_DISCORD_WEBHOOK")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let supplied_webhook = discord_webhook_opt
+    let supplied_webhook = args
+        .discord_webhook
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or(env_webhook);
@@ -659,33 +765,47 @@ fn run_quickstart(
         let mut cfg = ServiceConfig::load(&config_path)?;
         let mut dirty = false;
 
-        if let Some(p) = port_opt {
+        if let Some(p) = args.port {
             cfg.listen = format!("127.0.0.1:{}", p);
             dirty = true;
         }
-        if let Some(ref f) = ffmpeg_opt {
+        if let Some(ref f) = args.ffmpeg {
             cfg.ffmpeg_bin = f.clone();
             dirty = true;
         }
-        if let Some(t) = threads_opt {
+        if let Some(t) = args.threads {
             cfg.worker.render_threads = t.clamp(1, 16);
             dirty = true;
         }
-        if no_watch {
+        if args.no_watch {
             if cfg.local_watch.dir.is_some() {
                 cfg.local_watch.dir = None;
                 dirty = true;
             }
-        } else if let Some(ref wdir) = watch_dir_opt {
+        } else if let Some(ref wdir) = args.watch_dir {
             cfg.local_watch.dir = Some(wdir.to_string_lossy().to_string());
             dirty = true;
         }
-        if let Some(wsecs) = watch_wait_secs_opt {
+        if let Some(wsecs) = args.watch_wait_secs {
             cfg.local_watch.wait_secs = wsecs.min(60);
             dirty = true;
         }
-        if allow_insecure_upstream && !cfg.allow_insecure_upstream {
+        if args.allow_insecure_upstream && !cfg.allow_insecure_upstream {
             cfg.allow_insecure_upstream = true;
+            dirty = true;
+        }
+        if args.no_autostart && cfg.autostart != Some(false) {
+            cfg.autostart = Some(false);
+            dirty = true;
+        } else if !args.setup_only && cfg.autostart.is_none() {
+            let want = if args.background {
+                true
+            } else if io::stdin().is_terminal() {
+                prompt_for_autostart()?
+            } else {
+                true
+            };
+            cfg.autostart = Some(want);
             dirty = true;
         }
         if let Some(wh) = supplied_webhook {
@@ -696,7 +816,7 @@ fn run_quickstart(
             }
         }
 
-        let dink_url = if reset_token {
+        let dink_url = if args.reset_token {
             let raw_token = generate_route_token();
             let hash = hash_token_hex(&raw_token);
             if let Some(route) = cfg.routes.first_mut() {
@@ -730,22 +850,37 @@ fn run_quickstart(
         }
         (cfg, dink_url)
     } else {
+        if args.background {
+            bail!(
+                "no configuration found at {}; run e4d-render interactively once to set up your Discord webhook",
+                config_path.display()
+            );
+        }
         println!("First-time setup for local e4d-render (no external server required).");
         let webhook = match supplied_webhook {
             Some(wh) => {
-                validate_discord_webhook_url(&wh, allow_insecure_upstream)?;
+                validate_discord_webhook_url(&wh, args.allow_insecure_upstream)?;
                 wh
             }
-            None => prompt_for_discord_webhook(allow_insecure_upstream)?,
+            None => prompt_for_discord_webhook(args.allow_insecure_upstream)?,
+        };
+        let autostart_pref = if args.no_autostart {
+            Some(false)
+        } else if args.setup_only {
+            None
+        } else if io::stdin().is_terminal() {
+            Some(prompt_for_autostart()?)
+        } else {
+            Some(true)
         };
 
         let raw_token = generate_route_token();
         let token_sha256 = hash_token_hex(&raw_token);
-        let listen = format!("127.0.0.1:{}", port_opt.unwrap_or(8092));
-        let default_watch = if no_watch {
+        let listen = format!("127.0.0.1:{}", args.port.unwrap_or(8092));
+        let default_watch = if args.no_watch {
             None
         } else {
-            watch_dir_opt
+            args.watch_dir
                 .or_else(default_runelite_clips_dir)
                 .map(|p| p.to_string_lossy().to_string())
         };
@@ -754,14 +889,15 @@ fn run_quickstart(
             listen: listen.clone(),
             cache_dir: data_dir.join("cache").to_string_lossy().to_string(),
             cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB desktop disk cache cap
-            ffmpeg_bin: ffmpeg_opt.unwrap_or_else(|| "ffmpeg".into()),
+            ffmpeg_bin: args.ffmpeg.unwrap_or_else(|| "ffmpeg".into()),
             local_watch: LocalWatchConfig {
                 dir: default_watch,
-                wait_secs: watch_wait_secs_opt.unwrap_or(10).min(60),
+                wait_secs: args.watch_wait_secs.unwrap_or(10).min(60),
                 lookback_secs: 12,
                 clips_only: true,
             },
-            allow_insecure_upstream,
+            autostart: autostart_pref,
+            allow_insecure_upstream: args.allow_insecure_upstream,
             routes: vec![RouteConfig {
                 id: "local-runelite".into(),
                 token_sha256,
@@ -772,7 +908,7 @@ fn run_quickstart(
         };
         cfg.worker.concurrency = 1;
         cfg.worker.max_queue = 8;
-        cfg.worker.render_threads = threads_opt.unwrap_or(2).clamp(1, 16);
+        cfg.worker.render_threads = args.threads.unwrap_or(2).clamp(1, 16);
         cfg.worker.low_priority = true;
         cfg.worker.trim_heavy_caches_after_job = true;
 
@@ -782,76 +918,167 @@ fn run_quickstart(
         (cfg, Some(url))
     };
 
+    // Sync OS login autostart registration unless running `--setup-only`.
+    let mut autostart_banner = match cfg.autostart {
+        Some(true) => "enabled".to_string(),
+        Some(false) => "disabled (opted out; run `e4d-render autostart enable` to turn on)".to_string(),
+        None => "not configured".to_string(),
+    };
+    if !args.setup_only {
+        if args.no_autostart {
+            let _ = disable_autostart();
+        } else if cfg.autostart == Some(true) {
+            if let Ok(exe) = std::env::current_exe() {
+                match enable_autostart(&exe, explicit_config.as_deref()) {
+                    Ok(st) => {
+                        autostart_banner = format!("enabled ({})", st.location);
+                    }
+                    Err(err) => {
+                        autostart_banner = format!("failed to register ({})", err);
+                    }
+                }
+            }
+        }
+    }
+
     cfg.ffmpeg_bin = discover_ffmpeg_binary(&cfg.ffmpeg_bin);
     let ffmpeg_ver = check_ffmpeg_available(&cfg.ffmpeg_bin)
         .with_context(|| format!("FFmpeg not found. {}", ffmpeg_install_hint()))?;
     check_cache_dir_writable(Path::new(&cfg.cache_dir))?;
 
-    println!("============================================================");
-    println!("  e4d-render — Local RuneLite / Dink Webhook Relay");
-    println!("============================================================");
-    println!("  Config:     {}", config_path.display());
-    println!("  Cache dir:  {}", cfg.cache_dir);
-    println!("  FFmpeg:     {} ({})", cfg.ffmpeg_bin, ffmpeg_ver);
-    println!(
-        "  Safety:     {} | {} render threads | idle RAM cache trim={}",
-        if cfg.worker.low_priority {
-            "low CPU priority"
-        } else {
-            "normal CPU priority"
-        },
-        cfg.worker.render_threads,
-        cfg.worker.trim_heavy_caches_after_job
-    );
-    match cfg.local_watch.dir.as_deref() {
-        Some(dir) => {
-            let status = if Path::new(dir).is_dir() {
-                "active"
+    if !args.background {
+        println!("============================================================");
+        println!("  e4d-render — Local RuneLite / Dink Webhook Relay");
+        println!("============================================================");
+        println!("  Config:     {}", config_path.display());
+        println!("  Cache dir:  {}", cfg.cache_dir);
+        println!("  FFmpeg:     {} ({})", cfg.ffmpeg_bin, ffmpeg_ver);
+        println!("  Autostart:  {}", autostart_banner);
+        println!(
+            "  Safety:     {} | {} render threads | idle RAM cache trim={}",
+            if cfg.worker.low_priority {
+                "low CPU priority"
             } else {
-                "waiting for 3d-recorder to create folder"
-            };
+                "normal CPU priority"
+            },
+            cfg.worker.render_threads,
+            cfg.worker.trim_heavy_caches_after_job
+        );
+        match cfg.local_watch.dir.as_deref() {
+            Some(dir) => {
+                let status = if Path::new(dir).is_dir() {
+                    "active"
+                } else {
+                    "waiting for 3d-recorder to create folder"
+                };
+                println!(
+                    "  Clip watch: {} ({}, wait={}s)",
+                    dir, status, cfg.local_watch.wait_secs
+                );
+            }
+            None => {
+                println!("  Clip watch: disabled (only direct .e4d uploads will render)");
+            }
+        }
+        println!(
+            "  3D replay:  embertide_link={} (reads clip-links.json)",
+            cfg.defaults.include_embertide_link
+        );
+        println!();
+        if let Some(ref url) = dink_url {
+            println!("  Paste this URL into RuneLite -> Dink -> Primary Webhook URLs:");
+            println!();
+            println!("    {}", url);
+            println!();
+            println!("  Tips:");
+            println!("    - Enable 'Share every clip' in RuneLite's 3D Recorder plugin for");
+            println!("      1-click 'Watch in 3D on Embertide' links inside every Discord embed.");
+            println!("    - Append ?watch=0 on Dink overrides (Bank Value / Metadata) for");
+            println!("      instant forwarding without waiting for a 3D clip.");
+        } else {
             println!(
-                "  Clip watch: {} ({}, wait={}s)",
-                dir, status, cfg.local_watch.wait_secs
+                "  Dink URL not found in {}. Run with --reset-token to generate a new URL.",
+                url_file.display()
             );
         }
-        None => {
-            println!("  Clip watch: disabled (only direct .e4d uploads will render)");
-        }
+        println!("============================================================");
     }
-    println!(
-        "  3D replay:  embertide_link={} (reads clip-links.json)",
-        cfg.defaults.include_embertide_link
-    );
-    println!();
-    if let Some(ref url) = dink_url {
-        println!("  Paste this URL into RuneLite -> Dink -> Primary Webhook URLs:");
-        println!();
-        println!("    {}", url);
-        println!();
-        println!("  Tips:");
-        println!("    - Enable 'Share every clip' in RuneLite's 3D Recorder plugin for");
-        println!("      1-click 'Watch in 3D on Embertide' links inside every Discord embed.");
-        println!("    - Append ?watch=0 on Dink overrides (Bank Value / Metadata) for");
-        println!("      instant forwarding without waiting for a 3D clip.");
-    } else {
-        println!(
-            "  Dink URL not found in {}. Run with --reset-token to generate a new URL.",
-            url_file.display()
-        );
-    }
-    println!("============================================================");
 
-    if setup_only {
+    if args.setup_only {
         return Ok(());
     }
 
-    init_tracing(false);
+    // If an existing instance is already serving on this loopback port (e.g., started silently
+    // at Windows login), report status cleanly instead of failing with "address already in use".
+    if let Some(running_ver) = probe_running_relay(&cfg.listen) {
+        if !args.background {
+            println!();
+            println!(
+                "  e4d-render v{} is already running in the background on http://{}.",
+                running_ver, cfg.listen
+            );
+            println!("  Background log: {}", log_file.display());
+            println!("  To disable login autostart: e4d-render autostart disable");
+            if launched_in_own_console() {
+                pause_own_console();
+            }
+        }
+        return Ok(());
+    }
+
+    if args.background {
+        init_tracing_to_file(&log_file);
+    } else {
+        init_tracing(false);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building Tokio runtime")?;
     rt.block_on(e4d_render::server::run_server(cfg))
+}
+
+fn pause_own_console() {
+    let _ = write!(io::stderr(), "\nPress Enter to close...");
+    let _ = io::stderr().flush();
+    let mut _line = String::new();
+    let _ = io::stdin().read_line(&mut _line);
+}
+
+fn probe_running_relay(listen: &str) -> Option<String> {
+    let url = format!("http://{}/healthz", listen);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(350))
+        .timeout_read(Duration::from_millis(450))
+        .build();
+    let resp = agent.get(&url).call().ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    let body = resp.into_string().ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    if val.get("status").and_then(|v| v.as_str()) == Some("ok") {
+        return Some(
+            val.get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn prompt_for_autostart() -> Result<bool> {
+    println!();
+    print!("Start e4d-render automatically in the background when you sign in? [Y/n]: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    let n = io::stdin().read_line(&mut line)?;
+    if n == 0 {
+        return Ok(true);
+    }
+    let trimmed = line.trim().to_ascii_lowercase();
+    Ok(!matches!(trimmed.as_str(), "n" | "no" | "0" | "false"))
 }
 
 fn prompt_for_discord_webhook(allow_insecure_upstream: bool) -> Result<String> {
@@ -896,6 +1123,32 @@ fn init_tracing(json_logs: bool) {
     }
 }
 
+fn init_tracing_to_file(log_path: &Path) {
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0) > MAX_LOG_BYTES {
+        let _ = std::fs::write(log_path, b"");
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        Ok(file) => {
+            let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .init();
+        }
+        Err(_) => init_tracing(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,8 +1161,24 @@ mod tests {
 
     #[test]
     fn explicit_subcommands_still_parse() {
-        let cli = Cli::try_parse_from(["e4d-render", "quickstart", "--setup-only"])
+        let cli = Cli::try_parse_from(["e4d-render", "quickstart", "--setup-only", "--no-autostart"])
             .expect("quickstart subcommand should parse");
-        assert!(matches!(cli.cmd, Some(Commands::Quickstart { setup_only: true, .. })));
+        assert!(matches!(
+            cli.cmd,
+            Some(Commands::Quickstart {
+                setup_only: true,
+                no_autostart: true,
+                ..
+            })
+        ));
+        let cli2 = Cli::try_parse_from(["e4d-render", "autostart", "status"])
+            .expect("autostart subcommand should parse");
+        assert!(matches!(
+            cli2.cmd,
+            Some(Commands::Autostart {
+                action: CliAutostartAction::Status,
+                ..
+            })
+        ));
     }
 }

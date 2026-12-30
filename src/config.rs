@@ -41,6 +41,9 @@ pub struct ServiceConfig {
     pub defaults: RouteRenderDefaults,
     /// Optional local RuneLite `3d-recorder` clip folder auto-pairing (for running on the same PC as RuneLite).
     pub local_watch: LocalWatchConfig,
+    /// Opt-in/opt-out preference for auto-starting on OS login (`Some(true)` = enabled, `Some(false)` = opted out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<bool>,
     /// Allow non-Discord loopback upstream URLs (only for local testing; keep false in production).
     pub allow_insecure_upstream: bool,
     /// Configured webhook routes (token stored only as SHA-256 hash).
@@ -58,6 +61,7 @@ impl Default for ServiceConfig {
             worker: WorkerLimits::default(),
             defaults: RouteRenderDefaults::default(),
             local_watch: LocalWatchConfig::default(),
+            autostart: None,
             allow_insecure_upstream: false,
             routes: Vec::new(),
         }
