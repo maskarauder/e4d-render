@@ -1,31 +1,61 @@
 # e4d-render
 
-Standalone headless Old School RuneScape `.e4d` ([3D Replay Recorder](https://github.com/Zoinkwiz/3d-recorder) / Embertide) renderer to H.264/AAC MP4 and local **Dink → Discord** webhook relay, written in pure Rust + FFmpeg (no browser, no X11, no GPU, and no external server required).
+[![CI](https://github.com/maskarauder/e4d-render/actions/workflows/ci.yml/badge.svg)](https://github.com/maskarauder/e4d-render/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/maskarauder/e4d-render)](https://github.com/maskarauder/e4d-render/releases/latest)
+[![License: BSD-2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](LICENSE)
 
-When RuneLite's **Dink** plugin fires a notification (level up, death, loot drop, combat achievement, etc.) and **3D Replay Recorder** saves a clip, `e4d-render` automatically pairs the two on your computer, renders the 3D replay with authentic OSRS visuals, HUD, and audio into an inline-playable Discord MP4 (using Dink's screenshot as the poster thumbnail), and optionally links straight to the interactive 3D replay on Embertide.
+Turn your Old School RuneScape **Dink** Discord notifications into inline-playable **3D replay videos** automatically — right on your own PC, with no external server, browser, GPU, or Docker required.
+
+`e4d-render` is a standalone, pure-Rust + FFmpeg headless renderer for `.e4d` replays recorded by RuneLite's **[3D Replay Recorder](https://github.com/Zoinkwiz/3d-recorder)** (Embertide) plugin. When **Dink** fires a notification (level up, death, loot drop, combat achievement, pet, etc.), `e4d-render` pairs it with the newly saved `.e4d` clip, renders authentic OSRS 3D visuals, HUD, and audio into an H.264/AAC MP4 (using Dink's screenshot as the poster thumbnail), and posts it straight to your Discord webhook — optionally with a 1-click **Watch in 3D on Embertide** link.
 
 ---
 
-## Quickstart (Local Desktop — Windows, macOS & Linux)
+## How It Works
 
-You can run `e4d-render` right alongside RuneLite on the same computer with no VPS, domain, or Docker needed.
+```text
+RuneLite (Dink + 3D Replay Recorder)
+   │  POST http://127.0.0.1:8092/v1/dink/<token>
+   ▼
+e4d-render (runs quietly on your PC, 0% GPU, low CPU priority)
+   ├── Auto-pairs Dink event with ~/.runelite/plugin-data/3d-recorder/*-clip-*.e4d
+   ├── Fetches missing OSRS models/sprites/sounds on demand from OpenRS2
+   ├── Renders 3D scene + OSRS HUD + audio → H.264/AAC MP4 (<10 MB for Discord)
+   ├── Prepends Dink's screenshot as Frame 0 (Discord video poster thumbnail)
+   └── Reads public Embertide share URL from clip-links.json (never exposes owner_key)
+   │
+   ▼
+Discord Channel Webhook (rich Dink embed + playable MP4 + optional 3D link)
+```
+
+*(If no `.e4d` clip is saved for an event — or if rendering ever fails — `e4d-render` automatically forwards Dink's original screenshot so you never miss a notification.)*
+
+---
+
+## Quickstart (Windows, macOS & Linux)
 
 ### 1. Prerequisites
 
 - **FFmpeg** (only runtime dependency):
-  - **Windows:** `winget install Gyan.FFmpeg` (or place `ffmpeg.exe` next to `e4d-render.exe`)
-  - **macOS:** `brew install ffmpeg` (or place `ffmpeg` next to `e4d-render`)
+  - **Windows:** `winget install Gyan.FFmpeg` *(restart your terminal/Explorer after installing, or drop `ffmpeg.exe` next to `e4d-render.exe`)*
+  - **macOS:** `brew install ffmpeg` *(or drop `ffmpeg` next to `e4d-render`)*
   - **Linux (Ubuntu/Debian):** `sudo apt-get update && sudo apt-get install --yes ffmpeg`
-- **RuneLite plugins:**
-  - **Dink** (Plugin Hub)
-  - **3D Replay Recorder** (Plugin Hub)
+- **RuneLite Plugin Hub plugins:**
+  - **Dink**
+  - **3D Replay Recorder**
 
-### 2. Download a Release (or Build from Source)
+### 2. Download the Latest Release
 
-**Option A — Prebuilt binary (recommended):**
-Download the archive for your OS from the [GitHub Releases](https://github.com/maskarauder/e4d-render/releases) page and extract it.
+Download the archive for your OS from the **[Releases](https://github.com/maskarauder/e4d-render/releases/latest)** page and extract it anywhere convenient (for example `C:\Tools\e4d-render` on Windows):
 
-**Option B — Build from source** (requires [Rust](https://rustup.rs/)):
+- **Windows (`x86_64`):** `e4d-render-v*-windows-x86_64.zip` — Authenticode-signed via Azure Trusted Signing
+- **macOS (Apple Silicon):** `e4d-render-v*-macos-arm64.tar.gz`
+- **macOS (Intel):** `e4d-render-v*-macos-x86_64.tar.gz`
+- **Linux (`x86_64`):** `e4d-render-v*-linux-x86_64.tar.gz`
+
+Every release includes `SHA256SUMS.txt` for verifying downloads.
+
+<details>
+<summary>Or build from source (requires Rust)</summary>
 
 ```sh
 git clone https://github.com/maskarauder/e4d-render.git
@@ -35,44 +65,44 @@ cargo build --release --locked
 
 The compiled binary is written to `target/release/e4d-render` (`target\release\e4d-render.exe` on Windows).
 
-### 3. Launch `quickstart`
+</details>
 
-- **Windows:** Double-click `e4d-render.exe` directly (launching with no arguments defaults to `quickstart`; [`scripts/start-windows.bat`](scripts/start-windows.bat) is also provided for source builds)
-- **macOS:** Double-click `start-macos.command` (or run `./e4d-render` in Terminal)
-- **Linux:** Run `./e4d-render` (or `./e4d-render quickstart`)
+### 3. First-Time Setup
 
-On first launch, `quickstart` will:
-1. Ask for your Discord channel webhook URL (saved privately in `%APPDATA%\e4d-render\config.json` on Windows, `~/Library/Application Support/e4d-render/config.json` on macOS, or `~/.config/e4d-render/config.json` on Linux).
-2. Ask whether to **auto-start silently in the background when you sign in** (defaults to **Yes**; press `n` or pass `--no-autostart` to opt out).
-   - **Windows:** Registers a per-user Startup App (`HKCU\...\Run\e4d-render` — also toggleable in **Settings → Apps → Startup**) and hides its console window at login, logging to `%APPDATA%\e4d-render\e4d-render.log`.
+- **Windows:** Double-click **`e4d-render.exe`** directly *(launching with no arguments defaults to `quickstart`)*.
+- **macOS:** Double-click **`start-macos.command`** *(if Gatekeeper prompts on an unsigned macOS binary, right-click → Open, or run `xattr -dr com.apple.quarantine .` in the extracted folder)*.
+- **Linux:** Run `./e4d-render`.
+
+On first launch, `quickstart` walks you through two quick prompts:
+1. **Your Discord webhook URL** — saved privately in `%APPDATA%\e4d-render\config.json` (Windows), `~/Library/Application Support/e4d-render/config.json` (macOS), or `~/.config/e4d-render/config.json` (Linux, mode `0600`).
+2. **Start automatically in the background when you sign in? `[Y/n]`** — defaults to **Yes** (press `n` or pass `--no-autostart` to opt out):
+   - **Windows:** Adds a per-user Startup App (`HKCU\...\Run\e4d-render`, also toggleable in **Windows Settings → Apps → Startup**) that runs silently with no console window and logs to `%APPDATA%\e4d-render\e4d-render.log`.
    - **macOS:** Installs a per-user LaunchAgent in `~/Library/LaunchAgents/`.
    - **Linux:** Installs a `systemd --user` service (or XDG `~/.config/autostart/e4d-render.desktop`).
-   - Toggle anytime with `e4d-render autostart enable`, `e4d-render autostart disable`, or `e4d-render autostart status`.
-3. Enable **Desktop Safety Mode** so rendering never interferes with RuneLite:
-   - Low OS process priority (`BELOW_NORMAL_PRIORITY_CLASS` + hidden FFmpeg console on Windows; `nice +15` on macOS/Linux) and `2` render threads (`0%` GPU usage).
-   - Post-job heavy RAM cache trimming (~80 MiB idle RAM even when left running all day) with a 1 GiB disk cache cap.
-   - Bounded job queue (`8`) with automatic PNG fallback if a render ever fails or times out.
-4. Auto-watch `~/.runelite/plugin-data/3d-recorder` for newly saved `-clip-*.e4d` files and pair them with incoming Dink notifications.
-5. Print a ready-to-paste local webhook URL:
-   ```text
-   http://127.0.0.1:8092/v1/dink/<your-route-token>
-   ```
-   (Also saved to `dink-url.txt` alongside your config file.)
+   - Change anytime with `e4d-render autostart enable`, `e4d-render autostart disable`, or `e4d-render autostart status`.
+
+It then prints your local Dink webhook URL (also saved in `dink-url.txt` next to `config.json`):
+
+```text
+http://127.0.0.1:8092/v1/dink/<your-route-token>
+```
+
+> **Tip:** Once running in the background after a reboot, double-clicking `e4d-render.exe` again won't error — it detects the active background instance and shows your Dink URL, log file path, and autostart status.
 
 ### 4. Configure RuneLite
 
 1. **Dink → Primary Webhook URLs:** Paste your `http://127.0.0.1:8092/v1/dink/<your-route-token>` URL.
    - *Tip:* For Dink event types that never save a 3D clip (e.g., Bank Value or Metadata overrides), append `?watch=0` so they forward to Discord immediately without waiting for the clip flush window.
 2. **3D Replay Recorder:** Enable your desired **Auto-clip** triggers (Level Up, Death, Loot, etc.).
-   - *3D Replay links on Embertide:* Enable **"Share every clip"** in `3D Replay Recorder`. When enabled, `e4d-render` reads `clip-links.json` (never exposing `owner_key`) and adds a 1-click **Watch in 3D on Embertide** link straight into the Discord embed alongside the MP4.
+   - *1-click 3D Replay links on Embertide:* Enable **"Share every clip"** in `3D Replay Recorder`. `e4d-render` reads the public share link from `clip-links.json` (stripping any private `key`/`claim` and never exposing `owner_key`) and embeds a clickable **Watch in 3D on Embertide** link alongside the MP4.
 
-That's it — trigger any Dink event in-game and your Discord channel will receive the rich Dink embed with an inline playable MP4!
+Trigger any Dink event in-game and your Discord channel will receive the Dink embed with an inline playable MP4!
 
 ---
 
 ## Per-Webhook Query Parameters
 
-Append optional query parameters to any Dink webhook URL to customize behavior per channel or override:
+Append optional query parameters to any Dink webhook URL to customize behavior per channel or Dink override:
 
 | Parameter | Values | Effect |
 | --- | --- | --- |
@@ -81,28 +111,50 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 | `camera` | `recorded`, `follow`, `orbit`, `isometric` | Camera mode (default `recorded`) |
 | `thumbnail` | `0` / `1` | Prepend Dink's screenshot as Frame 0 poster thumbnail (default `1`) |
 | `embertide_link` | `0` / `1` | Inject 1-click Embertide 3D link from `clip-links.json` (default `1`) |
+| `hud` | `0` / `1` | Show/hide OSRS HUD widgets (default `1`) |
+| `audio` | `0` / `1` | Enable/disable synthesized OSRS game SFX (default `1`) |
+| `voice` | `0` / `1` | Include/exclude recorded `osrs.microphone` voice audio (default `1`) |
 
 ---
 
 ## Features
 
-- **Full `.e4d` format support (`src/e4d.rs`):** Reads both raw binary `E4D v1` containers (with `binary-v1` motion) and gzipped NDJSON (`mccr/0.1`, `e4d.spatial/1`, `e4d.osrs/7`) with strict decompression limits (gzip-bomb protection). Supports multi-scene transitions (`mccr.scene`), flat bridges and under-bridge scenery, Sailing boats (`osrs.boat` decks, hulls, facilities, `osrs.motion.boats`, and `scope: "gone"` lifetimes), other players, dynamic NPC variants, ground items, floor/actor spotanims, and pitched parabolic projectiles.
+- **Desktop Safety Mode (on by default):**
+  - Low OS process priority (`BELOW_NORMAL_PRIORITY_CLASS` + hidden FFmpeg console on Windows; `nice +15` on macOS/Linux), `2` CPU render threads, and **0% GPU usage** so RuneLite stays smooth.
+  - Post-job heavy RAM cache trimming (~80 MiB idle RAM) and automatic 1 GiB disk cache pruning.
+  - Bounded job queue with automatic PNG screenshot fallback if a render ever fails or times out.
+- **Full `.e4d` format support (`src/e4d.rs`):** Reads both raw binary `E4D v1` containers (`binary-v1` motion) and gzipped NDJSON (`mccr/0.1`, `e4d.spatial/1`, `e4d.osrs/7`) with strict decompression limits. Supports multi-scene transitions (`mccr.scene`), flat bridges and under-bridge scenery, Sailing boats (`osrs.boat` decks, hulls, facilities, `osrs.motion.boats`, and `scope: "gone"` lifetimes), other players, dynamic NPC variants, ground items, floor/actor spotanims, and pitched parabolic projectiles.
 - **Authentic OSRS 3D rendering (`src/cache/`, `src/scene.rs`, `src/raster.rs`):**
   - On-demand [OpenRS2 Archive](https://archive.openrs2.org/) client that resolves each clip's `cache_revision` automatically (including after Wednesday OSRS updates).
   - Classic vertex/bone animations (`tt == 0..3`), face alpha animations (`tt == 5`, e.g., level-up fireworks), Maya skeletal animations (`Animaya`), model face-priority z-biasing, and Index 9 perspective-correct UV textures with scrolling lava/rivers/currents.
 - **Live OSRS HUD & Audio (`src/hud.rs`, `src/audio.rs`):**
   - Authentic OpenRS2 prayer/PK headicons, `multihitsplats`, bitmap fonts, 3D inventory item icon projection, and edge-anchored `osrs.widgets` HUD (compass, minimap, orbs, XP drops, inventory/prayer panels, chatbox, boss HP bar, and click markers).
   - Jagex Index 4 procedural SFX synthesizer plus optional embedded 16 kHz microphone (`osrs.microphone`) or sidecar voice audio mixing.
-- **Hardened Dink Webhook Relay (`src/server.rs`, `src/local_watch.rs`, `src/queue.rs`, `src/worker.rs`, `src/discord.rs`):**
-  - Constant-time SHA-256 route-token authentication, strict Discord webhook URL allowlist (SSRF-proof, redirects disabled), private `0600` config/token permissions on Unix, and bounded concurrency/decompression/rate-limit budgets.
+- **Security & Resource Hardening (`src/server.rs`, `src/discord.rs`, `src/video.rs`):**
+  - Constant-time SHA-256 route-token authentication, strict Discord webhook URL allowlist (SSRF-proof, redirects disabled), private `0600` config/token permissions on Unix, and bounded concurrency, multipart field, decompression, and rate-limit budgets.
   - Immediate `202 Accepted` async queueing so Dink never times out, per-webhook `429 Retry-After` pacing, tail-trimmed clip duration (preserving deaths/drops at the end), and adaptive H.264/AAC encoding targeting Discord's 10 MB webhook cap.
+
+---
+
+## FAQ & Troubleshooting
+
+- **Will this slow down RuneLite?**
+  No. Rendering uses 0% GPU, runs at lowered OS priority with 2 CPU threads, trims heavy decoded meshes from RAM right after each clip, and idles at ~80 MiB RAM.
+- **Where are my config, cache, and background logs stored?**
+  - **Windows:** `%APPDATA%\e4d-render\` (`config.json`, `dink-url.txt`, `e4d-render.log`, `cache\`)
+  - **macOS:** `~/Library/Application Support/e4d-render/` (logs: `~/Library/Logs/e4d-render.log`)
+  - **Linux:** `~/.config/e4d-render/` (or `$XDG_CONFIG_HOME/e4d-render/`)
+- **How do I change my Discord webhook URL later?**
+  Run `e4d-render quickstart --discord-webhook "https://discord.com/api/webhooks/..."` (or edit `config.json`) and restart `e4d-render`.
+- **How do I disable autostart or uninstall?**
+  Run `e4d-render autostart disable` (or toggle **e4d-render** off in **Windows Settings → Apps → Startup**), stop the running process, and delete the binary plus its per-user app data folder above.
 
 ---
 
 ## CLI Reference
 
 ```sh
-# Interactive local desktop setup & relay (Windows / macOS / Linux; pass --no-autostart to opt out)
+# Interactive local desktop setup & relay (pass --no-autostart to opt out of login startup)
 e4d-render quickstart
 
 # Manage login autostart anytime
@@ -144,7 +196,8 @@ For Linux VPS hosting behind Caddy (`deploy/e4d-render.service`, `deploy/Caddyfi
 ## Development & Testing
 
 ```sh
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
 Optional local end-to-end clip tests automatically run when you point `E4D_TEST_CLIP` at a local `.e4d` recording:

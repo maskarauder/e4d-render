@@ -13,16 +13,16 @@ The unit file in [deploy/e4d-render.service](../deploy/e4d-render.service) appli
 - `MemoryHigh=1G` / `MemoryMax=1536M` (safe even without swap)
 - `PrivateTmp=true`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/e4d-render`
 
-### Step 1: Build Linux Binary & Install `ffmpeg`
-On the Ubuntu VPS (or build on Linux CI / WSL and copy the release binary):
+### Step 1: Download or Build the Linux Binary & Install `ffmpeg`
+Install `ffmpeg` and either download `e4d-render-v*-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/maskarauder/e4d-render/releases/latest) or build from source on Ubuntu:
 
 ```bash
 sudo apt-get update && sudo apt-get install --yes ffmpeg
-# If building directly on Ubuntu:
+# If building from source directly on Ubuntu:
 # sudo apt-get install --yes build-essential curl
 # curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 # source "$HOME/.cargo/env"
-# cargo build --release
+# cargo build --release --locked
 ```
 
 ### Step 2: Generate Private Config & Route Token
