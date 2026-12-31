@@ -1,6 +1,6 @@
 [package]
 name = "e4d-render"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "BSD-2-Clause"
 repository = "https://github.com/maskarauder/e4d-render"

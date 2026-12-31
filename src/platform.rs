@@ -53,6 +53,56 @@ pub fn launched_in_own_console() -> bool {
     }
 }
 
+/// Environment variable set on the re-spawned windowless child when `quickstart --background`
+/// detaches from a Windows console or Windows Terminal host so it never loops.
+pub const DETACHED_BG_ENV: &str = "E4D_RENDER_DETACHED";
+
+/// Detach from any attached Windows console / Windows Terminal window when running
+/// `quickstart --background`.
+///
+/// Under Windows 11's default Windows Terminal, `ShowWindow(GetConsoleWindow(), SW_HIDE)` only
+/// hides the internal ConPTY pseudo-console and leaves a blank Windows Terminal window open on
+/// screen. Re-spawning ourselves with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and
+/// `Stdio::null()` closes every ConPTY handle and exits the parent with code 0 so Windows
+/// Terminal closes immediately while the relay continues running invisibly.
+pub fn detach_background_console_if_needed() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        if std::env::var_os(DETACHED_BG_ENV).is_some() {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        }
+        let has_console = unsafe { !GetConsoleWindow().is_null() };
+        if !has_console {
+            return;
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            let mut cmd = Command::new(exe);
+            cmd.args(&orig_args)
+                .env(DETACHED_BG_ENV, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+            if cmd.spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+        // Fallback for classic conhost if spawning failed for any reason.
+        hide_own_console_window();
+    }
+}
+
 /// Hide the console window on Windows when launched directly at login (`quickstart --background`)
 /// in its own dedicated console window. Does nothing when invoked from an existing parent shell
 /// (PowerShell / cmd / Windows Terminal) or on non-Windows platforms.

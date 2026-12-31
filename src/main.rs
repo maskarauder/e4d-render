@@ -11,8 +11,8 @@ use e4d_render::config::{
 };
 use e4d_render::e4d::Recording;
 use e4d_render::platform::{
-    default_desktop_data_dir, default_runelite_clips_dir, discover_ffmpeg_binary,
-    ffmpeg_install_hint, hide_own_console_window, launched_in_own_console, write_private_text_file,
+    default_desktop_data_dir, default_runelite_clips_dir, detach_background_console_if_needed,
+    discover_ffmpeg_binary, ffmpeg_install_hint, launched_in_own_console, write_private_text_file,
 };
 use e4d_render::scene::{CameraConfig, CameraMode};
 use e4d_render::updater::{
@@ -800,14 +800,19 @@ fn run_autostart_cmd(action: CliAutostartAction, config_opt: Option<PathBuf>) ->
 }
 
 fn run_quickstart(args: QuickstartArgs) -> Result<()> {
-    if args.background {
-        hide_own_console_window();
-    }
-
     let explicit_config = args.config.clone();
     let config_path = args
         .config
         .unwrap_or_else(|| default_desktop_data_dir().join("config.json"));
+    if args.background && !config_path.exists() {
+        bail!(
+            "no configuration found at {}; run e4d-render interactively once to set up your Discord webhook",
+            config_path.display()
+        );
+    }
+    if args.background && !args.setup_only {
+        detach_background_console_if_needed();
+    }
     let data_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

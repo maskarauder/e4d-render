@@ -396,7 +396,12 @@ pub fn relaunch_updated_binary(exe_path: &Path, background: bool) -> Result<()> 
     #[cfg(windows)]
     {
         if background {
+            use std::process::Stdio;
             crate::platform::configure_child_command(&mut cmd, false);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env(crate::platform::DETACHED_BG_ENV, "1");
             cmd.spawn().context("launching updated background e4d-render")?;
             std::process::exit(0);
         } else {
