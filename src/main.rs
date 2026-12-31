@@ -15,6 +15,10 @@ use e4d_render::platform::{
     ffmpeg_install_hint, hide_own_console_window, launched_in_own_console, write_private_text_file,
 };
 use e4d_render::scene::{CameraConfig, CameraMode};
+use e4d_render::updater::{
+    check_and_apply_update, check_latest_release, cleanup_stale_old_binary,
+    relaunch_updated_binary, UpdateOutcome, SKIP_UPDATE_ENV,
+};
 use e4d_render::worker::{check_cache_dir_writable, check_ffmpeg_available};
 use e4d_render::{render_e4d_to_mp4, resolve_resolution_preset, RenderOptions, TrimMode};
 
@@ -275,6 +279,9 @@ enum Commands {
         /// Opt out of auto-starting e4d-render when you sign in to your PC
         #[arg(long)]
         no_autostart: bool,
+        /// Opt out of checking for and installing signed GitHub Releases automatically on restart
+        #[arg(long)]
+        no_autoupdate: bool,
         /// Run quietly in the background (hides the console window at Windows login and logs to e4d-render.log)
         #[arg(long)]
         background: bool,
@@ -291,9 +298,16 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Check for and install the latest signed e4d-render release from GitHub
+    Update {
+        /// Only check whether a newer release is available without downloading or installing it
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn main() -> Result<()> {
+    cleanup_stale_old_binary();
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
         let res = run_quickstart(QuickstartArgs::default());
@@ -627,6 +641,7 @@ fn main() -> Result<()> {
             reset_token,
             setup_only,
             no_autostart,
+            no_autoupdate,
             background,
             allow_insecure_upstream,
         } => {
@@ -642,12 +657,61 @@ fn main() -> Result<()> {
                 reset_token,
                 setup_only,
                 no_autostart,
+                no_autoupdate,
                 background,
                 allow_insecure_upstream,
             })?;
         }
         Commands::Autostart { action, config } => {
             run_autostart_cmd(action, config)?;
+        }
+        Commands::Update { check } => {
+            run_update_cmd(check)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_update_cmd(check_only: bool) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    if check_only {
+        match check_latest_release(current)? {
+            Some(upd) => {
+                println!(
+                    "Update available: v{} -> {} ({})",
+                    current, upd.tag, upd.html_url
+                );
+            }
+            None => {
+                println!("e4d-render v{} is already up to date.", current);
+            }
+        }
+        return Ok(());
+    }
+
+    match check_and_apply_update()? {
+        UpdateOutcome::UpToDate { current } => {
+            println!("e4d-render v{} is already up to date.", current);
+        }
+        UpdateOutcome::AvailableReadOnly {
+            current,
+            latest,
+            url,
+        } => {
+            println!(
+                "Update available: v{} -> {}, but the install directory is read-only.",
+                current, latest
+            );
+            println!("Download manually from: {}", url);
+        }
+        UpdateOutcome::Installed { from, to, exe_path } => {
+            println!(
+                "Updated e4d-render v{} -> {} at {}.",
+                from,
+                to,
+                exe_path.display()
+            );
+            println!("Restart e4d-render if it is currently running in the background.");
         }
     }
     Ok(())
@@ -666,6 +730,7 @@ struct QuickstartArgs {
     reset_token: bool,
     setup_only: bool,
     no_autostart: bool,
+    no_autoupdate: bool,
     background: bool,
     allow_insecure_upstream: bool,
 }
@@ -808,6 +873,10 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
             cfg.autostart = Some(want);
             dirty = true;
         }
+        if args.no_autoupdate && cfg.auto_update != Some(false) {
+            cfg.auto_update = Some(false);
+            dirty = true;
+        }
         if let Some(wh) = supplied_webhook {
             validate_discord_webhook_url(&wh, cfg.allow_insecure_upstream)?;
             if let Some(route) = cfg.routes.first_mut() {
@@ -897,6 +966,11 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
                 clips_only: true,
             },
             autostart: autostart_pref,
+            auto_update: if args.no_autoupdate {
+                Some(false)
+            } else {
+                Some(true)
+            },
             allow_insecure_upstream: args.allow_insecure_upstream,
             routes: vec![RouteConfig {
                 id: "local-runelite".into(),
@@ -954,6 +1028,14 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         println!("  Cache dir:  {}", cfg.cache_dir);
         println!("  FFmpeg:     {} ({})", cfg.ffmpeg_bin, ffmpeg_ver);
         println!("  Autostart:  {}", autostart_banner);
+        println!(
+            "  Updates:    {}",
+            if args.no_autoupdate || cfg.auto_update == Some(false) {
+                "disabled (--no-autoupdate)"
+            } else {
+                "auto-update on restart (verified signed releases)"
+            }
+        );
         println!(
             "  Safety:     {} | {} render threads | idle RAM cache trim={}",
             if cfg.worker.low_priority {
@@ -1026,11 +1108,54 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Check for a newer signed GitHub Release on startup (skipped in debug builds, when
+    // opted out, or immediately after a self-update re-exec).
+    let should_auto_update = !cfg!(debug_assertions)
+        && !args.no_autoupdate
+        && cfg.auto_update != Some(false)
+        && std::env::var_os(SKIP_UPDATE_ENV).is_none();
+
     if args.background {
         init_tracing_to_file(&log_file);
     } else {
         init_tracing(false);
     }
+
+    if should_auto_update {
+        match check_and_apply_update() {
+            Ok(UpdateOutcome::Installed { from, to, exe_path }) => {
+                tracing::info!(
+                    from = %from,
+                    to = %to,
+                    exe = %exe_path.display(),
+                    "installed verified update; restarting into new release"
+                );
+                if !args.background {
+                    println!("Updated e4d-render v{} -> {}; restarting...", from, to);
+                }
+                if let Err(err) = relaunch_updated_binary(&exe_path, args.background) {
+                    tracing::warn!(error = %err, "failed to relaunch updated binary; continuing with current version");
+                }
+            }
+            Ok(UpdateOutcome::AvailableReadOnly {
+                current,
+                latest,
+                url,
+            }) => {
+                tracing::info!(
+                    current = %current,
+                    latest = %latest,
+                    url = %url,
+                    "newer release available (install folder is read-only)"
+                );
+            }
+            Ok(UpdateOutcome::UpToDate { .. }) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "auto-update check failed; continuing startup");
+            }
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1179,6 +1304,12 @@ mod tests {
                 action: CliAutostartAction::Status,
                 ..
             })
+        ));
+        let cli3 = Cli::try_parse_from(["e4d-render", "update", "--check"])
+            .expect("update subcommand should parse");
+        assert!(matches!(
+            cli3.cmd,
+            Some(Commands::Update { check: true })
         ));
     }
 }

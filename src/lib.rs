@@ -11,6 +11,7 @@ pub mod queue;
 pub mod raster;
 pub mod scene;
 pub mod server;
+pub mod updater;
 pub mod video;
 pub mod worker;
 

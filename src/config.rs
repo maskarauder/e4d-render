@@ -44,6 +44,9 @@ pub struct ServiceConfig {
     /// Opt-in/opt-out preference for auto-starting on OS login (`Some(true)` = enabled, `Some(false)` = opted out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart: Option<bool>,
+    /// Auto-update to the latest signed GitHub Release on application restart (`None` / `Some(true)` = enabled, `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
     /// Allow non-Discord loopback upstream URLs (only for local testing; keep false in production).
     pub allow_insecure_upstream: bool,
     /// Configured webhook routes (token stored only as SHA-256 hash).
@@ -62,6 +65,7 @@ impl Default for ServiceConfig {
             defaults: RouteRenderDefaults::default(),
             local_watch: LocalWatchConfig::default(),
             autostart: None,
+            auto_update: None,
             allow_insecure_upstream: false,
             routes: Vec::new(),
         }

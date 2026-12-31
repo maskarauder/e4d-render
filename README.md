@@ -4,6 +4,8 @@
 [![Latest Release](https://img.shields.io/github/v/release/maskarauder/e4d-render)](https://github.com/maskarauder/e4d-render/releases/latest)
 [![License: BSD-2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](LICENSE)
 
+> **Website:** [maskarauder.com/e4d-render](https://maskarauder.com/e4d-render/) · **Setup Guide:** [OSRS Dink Video Messages Guide](https://maskarauder.com/guides/dink-video-messages-osrs/)
+
 Turn your Old School RuneScape **Dink** Discord notifications into inline-playable **3D replay videos** automatically — right on your own PC, with no external server, browser, GPU, or Docker required.
 
 `e4d-render` is a standalone, pure-Rust + FFmpeg headless renderer for `.e4d` replays recorded by RuneLite's **[3D Replay Recorder](https://github.com/Zoinkwiz/3d-recorder)** (Embertide) plugin. When **Dink** fires a notification (level up, death, loot drop, combat achievement, pet, etc.), `e4d-render` pairs it with the newly saved `.e4d` clip, renders authentic OSRS 3D visuals, HUD, and audio into an H.264/AAC MP4 (using Dink's screenshot as the poster thumbnail), and posts it straight to your Discord webhook — optionally with a 1-click **Watch in 3D on Embertide** link.
@@ -32,6 +34,8 @@ Discord Channel Webhook (rich Dink embed + playable MP4 + optional 3D link)
 ---
 
 ## Quickstart (Windows, macOS & Linux)
+
+Prefer a walkthrough with screenshots? See the **[OSRS Dink Video Messages Guide](https://maskarauder.com/guides/dink-video-messages-osrs/)** or the **[e4d-render overview page](https://maskarauder.com/e4d-render/)**.
 
 ### 1. Prerequisites
 
@@ -120,6 +124,9 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 
 ## Features
 
+- **Auto-Updates on Restart (verified signed releases):**
+  - On startup/restart, `e4d-render` checks GitHub Releases for a newer stable release, verifies the archive's SHA-256 against `SHA256SUMS.txt`, and on Windows strictly verifies the Authenticode signature (`WinVerifyTrust` + publisher pin) before atomically replacing and relaunching itself.
+  - Opt out anytime with `--no-autoupdate` (or `"auto_update": false` in `config.json`), or trigger/check manually with `e4d-render update` / `e4d-render update --check`.
 - **Desktop Safety Mode (on by default):**
   - Low OS process priority (`BELOW_NORMAL_PRIORITY_CLASS` + hidden FFmpeg console on Windows; `nice +15` on macOS/Linux), `2` CPU render threads, and **0% GPU usage** so RuneLite stays smooth.
   - Post-job heavy RAM cache trimming (~80 MiB idle RAM) and automatic 1 GiB disk cache pruning.
@@ -155,8 +162,12 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 ## CLI Reference
 
 ```sh
-# Interactive local desktop setup & relay (pass --no-autostart to opt out of login startup)
+# Interactive local desktop setup & relay (pass --no-autostart or --no-autoupdate to opt out)
 e4d-render quickstart
+
+# Check for or install the latest signed release manually
+e4d-render update --check
+e4d-render update
 
 # Manage login autostart anytime
 e4d-render autostart status

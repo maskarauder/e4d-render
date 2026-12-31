@@ -1051,3 +1051,174 @@ async fn local_watch_follows_recording_folder_txt_and_matches_clip_dink() {
     assert_eq!(matched_path, clip_path);
     assert!(!bytes.is_empty());
 }
+
+#[test]
+fn updater_semver_checksums_url_allowlist_and_extractors() {
+    use e4d_render::updater::{
+        extract_file_from_tar_gz, extract_file_from_zip, lookup_sha256_in_checksums, parse_semver,
+        validate_release_download_url, verify_sha256_hex,
+    };
+    use flate2::write::{DeflateEncoder, GzEncoder};
+    use flate2::{Compression, Crc};
+    use std::io::Write;
+
+    assert_eq!(parse_semver("v0.2.0"), Some((0, 2, 0)));
+    assert_eq!(parse_semver("0.1.3"), Some((0, 1, 3)));
+    assert!(parse_semver("v0.2.0-rc1").is_none());
+    assert!(parse_semver("0.2.0").unwrap() > parse_semver("0.1.3").unwrap());
+
+    // Strict GitHub release download URL allowlist
+    assert!(validate_release_download_url(
+        "https://github.com/maskarauder/e4d-render/releases/download/v0.2.0/e4d-render-v0.2.0-windows-x86_64.zip"
+    )
+    .is_ok());
+    assert!(validate_release_download_url(
+        "https://github.com/evil/e4d-render/releases/download/v0.2.0/e4d-render.zip"
+    )
+    .is_err());
+    assert!(validate_release_download_url(
+        "http://github.com/maskarauder/e4d-render/releases/download/v0.2.0/e4d-render.zip"
+    )
+    .is_err());
+
+    // SHA256SUMS.txt lookup & constant-time verification
+    let payload = b"signed-binary-payload-bytes";
+    let expected_hex = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>()
+    };
+    let sums = format!(
+        "{}  e4d-render-v0.2.0-windows-x86_64.zip\n0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n",
+        expected_hex
+    );
+    let found = lookup_sha256_in_checksums(&sums, "e4d-render-v0.2.0-windows-x86_64.zip").unwrap();
+    assert_eq!(found, expected_hex);
+    assert!(verify_sha256_hex(payload, &found));
+    assert!(!verify_sha256_hex(b"tampered", &found));
+
+    // Build a minimal valid Deflate ZIP archive containing `e4d-render.exe`
+    let build_zip = |entry_name: &str, data: &[u8]| -> Vec<u8> {
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
+        let mut def = DeflateEncoder::new(Vec::new(), Compression::default());
+        def.write_all(data).unwrap();
+        let comp = def.finish().unwrap();
+
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        zip.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+        zip.extend_from_slice(&crc32.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(entry_name.as_bytes());
+        zip.extend_from_slice(&comp);
+
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&crc32.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        zip.extend_from_slice(entry_name.as_bytes());
+        let cd_size = (zip.len() as u32) - cd_offset;
+
+        // End of central directory
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    };
+
+    let good_zip = build_zip("e4d-render.exe", payload);
+    let extracted_zip = extract_file_from_zip(&good_zip, "e4d-render.exe", 1024).unwrap();
+    assert_eq!(extracted_zip, payload);
+    assert!(extract_file_from_zip(&good_zip, "e4d-render.exe", 8).is_err());
+
+    let traversal_zip = build_zip("../e4d-render.exe", payload);
+    assert!(extract_file_from_zip(&traversal_zip, "e4d-render.exe", 1024).is_err());
+
+    // Build a minimal valid TAR.GZ archive containing `e4d-render-v0.2.0/e4d-render`
+    let build_tgz = |entry_name: &str, data: &[u8]| -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        hdr[..entry_name.len()].copy_from_slice(entry_name.as_bytes());
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        let sz = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(sz.as_bytes());
+        hdr[156] = b'0';
+
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    };
+
+    let good_tgz = build_tgz("e4d-render-v0.2.0/e4d-render", payload);
+    let extracted_tgz = extract_file_from_tar_gz(&good_tgz, "e4d-render", 1024).unwrap();
+    assert_eq!(extracted_tgz, payload);
+    assert!(extract_file_from_tar_gz(&good_tgz, "e4d-render", 8).is_err());
+
+    let bad_tgz = build_tgz("../e4d-render", payload);
+    assert!(extract_file_from_tar_gz(&bad_tgz, "e4d-render", 1024).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_authenticode_rejects_unsigned_binary() {
+    use e4d_render::updater::{extract_file_from_zip, verify_windows_authenticode};
+
+    let exe = std::env::current_exe().unwrap();
+    // Test runner binary compiled by Cargo is unsigned and must be rejected.
+    assert!(verify_windows_authenticode(&exe, None).is_err());
+
+    // Optional live check against a real Azure-signed release zip (set E4D_TEST_SIGNED_ZIP).
+    if let Ok(zip_path) = std::env::var("E4D_TEST_SIGNED_ZIP") {
+        let zip_bytes = std::fs::read(&zip_path).expect("reading E4D_TEST_SIGNED_ZIP");
+        let bin = extract_file_from_zip(&zip_bytes, "e4d-render.exe", 32 * 1024 * 1024)
+            .expect("extracting e4d-render.exe from real release zip");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "e4d-signed-verify-{}",
+            e4d_render::queue::RenderJob::generate_id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let _guard = TempDirGuard(tmp_dir.clone());
+        let extracted = tmp_dir.join("e4d-render.exe");
+        std::fs::write(&extracted, &bin).unwrap();
+        verify_windows_authenticode(&extracted, Some(&extracted))
+            .expect("real Azure-signed e4d-render.exe must pass WinVerifyTrust and publisher pin");
+    }
+}
