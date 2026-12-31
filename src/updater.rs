@@ -391,7 +391,7 @@ pub fn relaunch_updated_binary(exe_path: &Path, background: bool) -> Result<()> 
         let _ = background;
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        return Err(err).context("re-executing updated e4d-render binary");
+        Err(err).context("re-executing updated e4d-render binary")
     }
     #[cfg(windows)]
     {
