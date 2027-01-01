@@ -70,6 +70,8 @@ pub struct Recording {
     pub clip_title: Option<String>,
     pub clip_reason: Option<String>,
     pub clip_at_s: Option<f64>,
+    /// Recording start timestamp in Unix UTC milliseconds (from `mccr.header.started_at`).
+    pub started_at_utc_ms: Option<i64>,
     pub sky_color: u32,
     pub sky_colors: Vec<(f64, u32)>,
     pub delta_motion: bool,
@@ -109,6 +111,17 @@ pub struct SceneData {
     pub ground_items: Vec<GroundItemEvent>,
     pub hits: Vec<HitEvent>,
     pub head_icons: HashMap<String, Vec<HeadIconSample>>,
+    /// Optional 3D skybox meshes captured by `3d-recorder` (`osrs.skybox`).
+    pub skyboxes: Vec<(f64, Option<SkyboxMesh>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkyboxMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<[usize; 3]>,
+    /// Per-face Jagex HSL vertex colors `[c1, c2, c3]`.
+    pub face_hsl: Vec<[i32; 3]>,
+    pub face_alphas: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -907,6 +920,7 @@ impl Recording {
             clip_title: None,
             clip_reason: None,
             clip_at_s: None,
+            started_at_utc_ms: None,
             sky_color: 0x000000,
             sky_colors: Vec::new(),
             delta_motion: false,
@@ -1145,6 +1159,15 @@ impl Recording {
                     }
                 }
             }
+            if let Some(started) = v
+                .get("started_at")
+                .or_else(|| v.get("ts"))
+                .and_then(|s| s.as_str())
+            {
+                if let Some(ms) = crate::graphics::parse_iso8601_utc_ms(started) {
+                    rec.started_at_utc_ms = Some(ms);
+                }
+            }
             if let Some(clip) = v.get("clip") {
                 rec.clip_title = clip.get("title").and_then(|s| s.as_str()).map(String::from);
                 rec.clip_reason = clip.get("reason").and_then(|s| s.as_str()).map(String::from);
@@ -1209,6 +1232,12 @@ impl Recording {
                         rec.sky_color = sky_u32;
                     }
                     rec.sky_colors.push((t, sky_u32));
+                }
+            }
+            "osrs.skybox" => {
+                let scene = rec.scenes.last_mut().unwrap();
+                if scene.skyboxes.len() < 2000 {
+                    scene.skyboxes.push((t, parse_skybox_mesh(payload)));
                 }
             }
             "osrs.ground" => {
@@ -2710,5 +2739,59 @@ fn parse_widget_event(t: f64, payload: &Value) -> Option<WidgetEvent> {
         withheld,
         parent,
         comps,
+    })
+}
+
+fn parse_skybox_mesh(payload: &Value) -> Option<SkyboxMesh> {
+    if payload.get("present").and_then(|b| b.as_bool()) == Some(false) {
+        return None;
+    }
+    let pos_arr = payload.get("positions").and_then(|a| a.as_array())?;
+    let idx_arr = payload.get("indices").and_then(|a| a.as_array())?;
+    let col_arr = payload.get("colors").and_then(|a| a.as_array())?;
+    let v_count = pos_arr.len() / 3;
+    let f_count = idx_arr.len() / 3;
+    if v_count == 0 || f_count == 0 || v_count > 16_384 || f_count > 16_384 || col_arr.len() < f_count * 3 {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(v_count);
+    for i in 0..v_count {
+        let x = pos_arr[i * 3].as_f64()? as f32;
+        let y = pos_arr[i * 3 + 1].as_f64()? as f32;
+        let z = pos_arr[i * 3 + 2].as_f64()? as f32;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return None;
+        }
+        positions.push([x, y, z]);
+    }
+    let alphas = payload.get("alphas").and_then(|a| a.as_array());
+    let mut indices = Vec::with_capacity(f_count);
+    let mut face_hsl = Vec::with_capacity(f_count);
+    let mut face_alphas = Vec::with_capacity(f_count);
+    for f in 0..f_count {
+        let a = idx_arr[f * 3].as_u64()? as usize;
+        let b = idx_arr[f * 3 + 1].as_u64()? as usize;
+        let c = idx_arr[f * 3 + 2].as_u64()? as usize;
+        if a >= v_count || b >= v_count || c >= v_count {
+            return None;
+        }
+        indices.push([a, b, c]);
+        face_hsl.push([
+            col_arr[f * 3].as_i64().unwrap_or(0) as i32,
+            col_arr[f * 3 + 1].as_i64().unwrap_or(0) as i32,
+            col_arr[f * 3 + 2].as_i64().unwrap_or(0) as i32,
+        ]);
+        let al = alphas
+            .and_then(|arr| arr.get(f))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(255) as u8;
+        face_alphas.push(al);
+    }
+    Some(SkyboxMesh {
+        positions,
+        indices,
+        face_hsl,
+        face_alphas,
     })
 }

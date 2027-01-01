@@ -177,6 +177,7 @@ fn trim_modes_preserve_tail_and_trigger() {
         dump_frame_png: None,
         deadline: None,
         low_priority: false,
+        graphics: Default::default(),
     };
 
     let (s_tail, e_tail) = compute_time_window(&rec, &base);
@@ -1221,4 +1222,124 @@ fn windows_authenticode_rejects_unsigned_binary() {
         verify_windows_authenticode(&extracted, Some(&extracted))
             .expect("real Azure-signed e4d-render.exe must pass WinVerifyTrust and publisher pin");
     }
+}
+
+#[test]
+fn graphics_profile_loader_season_daylight_and_overrides() {
+    use e4d_render::graphics::{
+        apply_post_processing_rgb, apply_seasonal_foliage_to_model, apply_seasonal_tile_hsl,
+        parse_iso8601_utc_ms, parse_properties_str, resolve_scene_graphics, resolve_season,
+        sun_position_rad, utc_month_from_ms, ActiveRenderer, ColorBlindMode, DaylightCycleMode,
+        GraphicsConfig, GraphicsMode, PostProcessSettings, ResolvedGraphicsProfile,
+        SeasonalHemisphere, SeasonalTheme,
+    };
+
+    // 1. ISO-8601 UTC timestamp + seasonal calendar resolution
+    let dec_ms = parse_iso8601_utc_ms("2026-12-30T00:09:26.123Z").unwrap();
+    assert_eq!(utc_month_from_ms(dec_ms), 12);
+    assert_eq!(
+        resolve_season(SeasonalTheme::Automatic, SeasonalHemisphere::Northern, dec_ms),
+        SeasonalTheme::Winter
+    );
+    assert_eq!(
+        resolve_season(SeasonalTheme::Automatic, SeasonalHemisphere::Southern, dec_ms),
+        SeasonalTheme::Summer
+    );
+    let oct_ms = parse_iso8601_utc_ms("2026-10-15T17:00:00Z").unwrap();
+    assert_eq!(
+        resolve_season(SeasonalTheme::Automatic, SeasonalHemisphere::Northern, oct_ms),
+        SeasonalTheme::Autumn
+    );
+
+    // 2. Solar astronomy sanity: NYC noon (17:00 UTC) sun is above horizon; midnight (05:00 UTC) is below
+    let (noon_alt, _) = sun_position_rad(oct_ms, 40.7128, -74.0060);
+    assert!(noon_alt > 0.3, "expected positive sun altitude at NYC noon, got {}", noon_alt);
+    let night_ms = parse_iso8601_utc_ms("2026-10-15T05:00:00Z").unwrap();
+    let (night_alt, _) = sun_position_rad(night_ms, 40.7128, -74.0060);
+    assert!(night_alt < -0.3, "expected negative sun altitude at NYC midnight, got {}", night_alt);
+
+    // 3. Java .properties parser + synthetic RuneLite profiles2 resolution
+    let parsed = parse_properties_str(
+        "# comment\nrunelite.hdplugin=true\nhd.seasonalTheme=AUTOMATIC\nhd.daylightCycle=SUNSET\nhd.drawDistance=85\nhd.colorBlindMode=PROTANOPE\n",
+    );
+    assert_eq!(parsed.get("runelite.hdplugin").map(String::as_str), Some("true"));
+    assert_eq!(parsed.get("hd.daylightCycle").map(String::as_str), Some("SUNSET"));
+
+    let tmp_rl = std::env::temp_dir().join(format!(
+        "e4d-rl-prof-{}",
+        e4d_render::queue::RenderJob::generate_id()
+    ));
+    let prof_dir = tmp_rl.join("profiles2");
+    std::fs::create_dir_all(&prof_dir).unwrap();
+    let _guard = TempDirGuard(tmp_rl.clone());
+    std::fs::write(
+        prof_dir.join("profiles.json"),
+        r#"{"profiles":[{"id":42,"name":"Main","active":true}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        prof_dir.join("Main-42.properties"),
+        "runelite.hdplugin=true\nhd.seasonalTheme=AUTOMATIC\nhd.seasonalHemisphere=NORTHERN\nhd.daylightCycle=SUNSET\nhd.drawDistance=80\nhd.fogDepthMode=DYNAMIC\nhd.atmosphericLighting=true\nhd.colorBlindMode=PROTANOPE\n",
+    )
+    .unwrap();
+
+    let cfg = GraphicsConfig {
+        enabled: Some(true),
+        mode: GraphicsMode::Auto,
+        runelite_dir: Some(tmp_rl.to_string_lossy().to_string()),
+        ..GraphicsConfig::default()
+    };
+    let prof = ResolvedGraphicsProfile::resolve(&cfg, Some(dec_ms));
+    assert_eq!(prof.renderer, ActiveRenderer::Hd117);
+    assert_eq!(prof.seasonal_theme, SeasonalTheme::Winter);
+    assert_eq!(prof.daylight_cycle, DaylightCycleMode::Sunset);
+    assert_eq!(prof.draw_distance_tiles as i32, 80);
+    // Personal colorblind filter stays off by default for shared clips unless explicitly opted in.
+    assert_eq!(prof.colorblind_mode, ColorBlindMode::None);
+
+    // 4. 117 HD area resolution: Lumbridge Overworld gets Winter snow & sky dome; Kharidian Desert stays snowless; TzHaar gets volcanic lighting
+    let lumb = resolve_scene_graphics(&prof, 3222, 3218, 0, false, 0, "surface");
+    assert!(lumb.is_overworld);
+    assert!(lumb.allow_seasonal_snow);
+    assert!(lumb.sky_dome.is_some());
+    assert!(lumb.lighting.is_some());
+
+    let desert = resolve_scene_graphics(&prof, 3300, 3100, 0, false, 0, "surface");
+    assert!(!desert.allow_seasonal_snow, "Kharidian Desert should not get Winter snow");
+
+    let tzhaar = resolve_scene_graphics(&prof, 2445, 5178, 0, false, 0, "tzhaar");
+    assert_eq!(tzhaar.env_key, "TZHAAR");
+    assert!(!tzhaar.allow_seasonal_snow);
+
+    // 5. Seasonal ground snow & autumn foliage transforms
+    let grass_hsl: u16 = (18 << 10) | (5 << 7) | 52;
+    let winter_grass = apply_seasonal_tile_hsl(grass_hsl, -1, &lumb);
+    assert_ne!(winter_grass, grass_hsl);
+    assert!((winter_grass & 0x7F) > 85, "Winter snow should brighten grass");
+    assert!(((winter_grass >> 7) & 0x7) <= 1, "Winter snow should desaturate grass");
+
+    let mut autumn_prof = prof.clone();
+    autumn_prof.seasonal_theme = SeasonalTheme::Autumn;
+    let lumb_autumn = resolve_scene_graphics(&autumn_prof, 3222, 3218, 0, false, 0, "surface");
+    let trunk_hsl = ((6u16 << 10) | (4 << 7) | 38) as i16;
+    let leaf_hsl = ((20u16 << 10) | (5 << 7) | 48) as i16;
+    let mut face_colors = [trunk_hsl, leaf_hsl];
+    apply_seasonal_foliage_to_model(&mut face_colors, None, "Oak tree", 2, &lumb_autumn);
+    assert_eq!(face_colors[0], trunk_hsl, "Tree trunk should stay brown");
+    assert_ne!(face_colors[1], leaf_hsl, "Tree canopy should turn autumn hue");
+
+    // 6. Post-processing colorblind Daltonization modifies red-green contrast safely
+    let mut px = [220u8, 40, 40, 40, 200, 40];
+    let orig = px;
+    apply_post_processing_rgb(
+        &mut px,
+        2,
+        1,
+        PostProcessSettings {
+            colorblind_mode: ColorBlindMode::Protanope,
+            colorblind_intensity: 1.0,
+            ..PostProcessSettings::default()
+        },
+    );
+    assert_ne!(px, orig);
 }

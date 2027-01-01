@@ -28,6 +28,15 @@ rendering conventions:
   `BODY_COLOURS` player appearance recoloring palettes in `src/cache/defs.rs`
   (adapted via `3d-recorder`'s `BodyColors.java`).
   Copyright (c) 2023, ScreteMonge
+- **117 HD (`117HD/RLHD`)** (<https://github.com/117HD/RLHD>):
+  BSD 2-Clause area/environment definitions, sky presets (`src/data/hd117_envs.json.gz`),
+  astronomical solar/lunar daylight-cycle formulas, distance/ground fog curves,
+  seasonal theme calendars/HSL rules, and colorblind compensation matrices referenced
+  in `src/graphics.rs` and `src/raster.rs` (no third-party texture packs are bundled).
+  Copyright (c) 2021, 117 <https://twitter.com/117scape>
+  Copyright (c) 2022, Hooder <ahooder@protonmail.com>
+  Copyright (c) 2020, Ben Poulson <https://github.com/benpoulson>
+  Copyright (c) 2018, Adam <Adam@sigterm.info>
 
 Each of the projects above is distributed under the BSD 2-Clause License:
 

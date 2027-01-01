@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod discord;
 pub mod e4d;
+pub mod graphics;
 pub mod hud;
 pub mod local_watch;
 pub mod platform;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use crate::cache::openrs2::OpenRs2Cache;
 use crate::cache::AssetStore;
 use crate::e4d::Recording;
+use crate::graphics::{GraphicsConfig, ResolvedGraphicsProfile};
 use crate::scene::{CameraConfig, SceneRenderer};
 use crate::video::{decode_thumbnail_rgb24, save_png, VideoEncoder};
 
@@ -78,6 +80,8 @@ pub struct RenderOptions {
     pub deadline: Option<Instant>,
     /// Spawn child `ffmpeg` processes at lowered CPU priority (and hidden window on Windows).
     pub low_priority: bool,
+    /// Optional RuneLite GPU / 117 HD graphics settings (defaults to classic OSRS software rendering).
+    pub graphics: GraphicsConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +192,8 @@ pub fn render_recording_with_assets(
     }
 
     let t2 = Instant::now();
-    let renderer = SceneRenderer::build(rec, assets, opts.show_hud);
+    let resolved_gfx = ResolvedGraphicsProfile::resolve(&opts.graphics, rec.started_at_utc_ms);
+    let renderer = SceneRenderer::build_with_graphics(rec, assets, opts.show_hud, resolved_gfx);
     let build_time = t2.elapsed();
 
     if let Some((dump_t, ref png_path)) = opts.dump_frame_png {

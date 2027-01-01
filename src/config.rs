@@ -11,6 +11,7 @@ use std::path::Path;
 use subtle::ConstantTimeEq;
 use url::Url;
 
+use crate::graphics::GraphicsConfig;
 use crate::scene::{CameraConfig, CameraMode};
 use crate::{resolve_resolution_preset, RenderOptions, TrimMode};
 
@@ -47,6 +48,9 @@ pub struct ServiceConfig {
     /// Auto-update to the latest signed GitHub Release on application restart (`None` / `Some(true)` = enabled, `Some(false)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
+    /// Optional RuneLite GPU / 117 HD visual rendering settings (day/night cycle, seasonal themes, atmospheric lighting & fog).
+    #[serde(default)]
+    pub graphics: GraphicsConfig,
     /// Allow non-Discord loopback upstream URLs (only for local testing; keep false in production).
     pub allow_insecure_upstream: bool,
     /// Configured webhook routes (token stored only as SHA-256 hash).
@@ -66,6 +70,7 @@ impl Default for ServiceConfig {
             local_watch: LocalWatchConfig::default(),
             autostart: None,
             auto_update: None,
+            graphics: GraphicsConfig::default(),
             allow_insecure_upstream: false,
             routes: Vec::new(),
         }
@@ -739,6 +744,7 @@ impl ServiceConfig {
                 dump_frame_png: None,
                 deadline: None,
                 low_priority: self.worker.low_priority,
+                graphics: self.graphics.clone(),
             },
             thumbnail_from_screenshot,
             include_embertide_link,

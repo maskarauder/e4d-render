@@ -1,5 +1,6 @@
 use crate::cache::defs::{OsrsFont, SpriteFrame};
 use crate::cache::TexturePixels;
+use crate::graphics::{apply_post_processing_rgb, PostProcessSettings, ResolvedSceneGraphics, SkyDome};
 
 const NEAR_Z: f32 = 48.0;
 
@@ -67,6 +68,20 @@ impl Camera {
         let inv = self.focal / v[2];
         Some((self.cx + v[0] * inv, self.cy + v[1] * inv))
     }
+
+    /// Compute the normalized OSRS world-space ray passing through screen pixel `(px, py)`.
+    #[inline]
+    pub fn pixel_ray_world(&self, px: f32, py: f32) -> [f32; 3] {
+        let vx = px - self.cx;
+        let vy = py - self.cy;
+        let vz = self.focal;
+        let dy = vy * self.cos_pitch + vz * self.sin_pitch;
+        let z1 = vz * self.cos_pitch - vy * self.sin_pitch;
+        let dx = vx * self.cos_yaw - z1 * self.sin_yaw;
+        let dz = z1 * self.cos_yaw + vx * self.sin_yaw;
+        let inv = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+        [dx * inv, dy * inv, dz * inv]
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +105,7 @@ struct ClipVert {
     x: f32,
     y: f32,
     z: f32,
+    wy: f32,
     r: f32,
     g: f32,
     b: f32,
@@ -113,6 +129,18 @@ pub struct FrameBuffer {
     pub rgb: Vec<u8>,
     pub depth: Vec<f32>,
     pub sky: [u8; 3],
+    /// Dedicated ground-fog RGB (preserves dark moody swamp/cave fog like Morytania).
+    pub ground_fog_rgb: [u8; 3],
+    /// Compact 1/4-resolution sky-fog color grid (`fog_grid_w * fog_grid_h * 3`) for fast seamless horizon fog.
+    pub sky_fog_grid: Option<(usize, usize, Vec<u8>)>,
+    /// Precomputed 256-entry exponential fog lookup table (`None` = classic linear fog).
+    pub exp_fog_lut: Option<[f32; 256]>,
+    /// 117 HD world-Y ground fog (`0.0` = disabled).
+    pub ground_fog_opacity: f32,
+    pub ground_fog_start: f32,
+    pub ground_fog_end: f32,
+    /// RuneLite GPU `brightTextures` toggle.
+    pub bright_textures: bool,
 }
 
 impl FrameBuffer {
@@ -139,7 +167,98 @@ impl FrameBuffer {
             rgb,
             depth: vec![f32::INFINITY; n],
             sky,
+            ground_fog_rgb: sky,
+            sky_fog_grid: None,
+            exp_fog_lut: None,
+            ground_fog_opacity: 0.0,
+            ground_fog_start: -200.0,
+            ground_fog_end: -500.0,
+            bright_textures: false,
         }
+    }
+
+    /// Construct a `FrameBuffer` initialized with RuneLite GPU / 117 HD fog & sky-fog LUTs.
+    /// Full-resolution sky dome pixels (with stars/sun/moon) are filled lazily only on uncovered
+    /// pixels (`depth == INFINITY`) via `fill_sky_dome_background`.
+    pub fn new_with_graphics(
+        width: usize,
+        height: usize,
+        sky_fallback: [u8; 3],
+        cam: &Camera,
+        gfx: &ResolvedSceneGraphics,
+    ) -> Self {
+        let exp_fog_lut = if gfx.fog_density > 0.0 {
+            let mut lut = [0.0f32; 256];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let norm = (i as f32 / 255.0) * 3.0;
+                *slot = 1.0 - (-norm * gfx.fog_density).exp();
+            }
+            Some(lut)
+        } else {
+            None
+        };
+
+        let sky_fog_grid = gfx.sky_dome.as_ref().map(|dome| {
+            // 1/8-scale smooth sky-fog grid (~120x68 = 8,160 samples instead of 518,400!)
+            let gw = (width / 8).max(8);
+            let gh = (height / 8).max(8);
+            let mut grid = vec![0u8; gw * gh * 3];
+            let sx = width as f32 / gw as f32;
+            let sy = height as f32 / gh as f32;
+            for gy in 0..gh {
+                let py = (gy as f32 + 0.5) * sy;
+                let row = gy * gw * 3;
+                for gx in 0..gw {
+                    let ray = cam.pixel_ray_world((gx as f32 + 0.5) * sx, py);
+                    let c = dome.sample_srgb(ray, false);
+                    let off = row + gx * 3;
+                    grid[off] = c[0];
+                    grid[off + 1] = c[1];
+                    grid[off + 2] = c[2];
+                }
+            }
+            (gw, gh, grid)
+        });
+
+        let init_sky = if gfx.renderer == crate::graphics::ActiveRenderer::Hd117 {
+            gfx.fog_rgb
+        } else {
+            sky_fallback
+        };
+        let mut fb = Self::new(width, height, init_sky);
+        fb.ground_fog_rgb = gfx.ground_fog_rgb;
+        fb.sky_fog_grid = sky_fog_grid;
+        fb.exp_fog_lut = exp_fog_lut;
+        fb.ground_fog_opacity = gfx.ground_fog_opacity;
+        fb.ground_fog_start = gfx.ground_fog_start;
+        fb.ground_fog_end = gfx.ground_fog_end;
+        fb.bright_textures = gfx.bright_textures;
+        fb
+    }
+
+    /// Evaluate the full-resolution 117 HD sky dome (sun glow, sun/moon disks, starfield) ONLY on
+    /// pixels not covered by opaque world geometry (`depth == INFINITY`).
+    pub fn fill_sky_dome_background(&mut self, cam: &Camera, dome: &SkyDome) {
+        let w = self.width;
+        for y in 0..self.height {
+            let py = y as f32 + 0.5;
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                if self.depth[idx].is_infinite() {
+                    let ray = cam.pixel_ray_world(x as f32 + 0.5, py);
+                    let c = dome.sample_srgb(ray, true);
+                    let p3 = idx * 3;
+                    self.rgb[p3] = c[0];
+                    self.rgb[p3 + 1] = c[1];
+                    self.rgb[p3 + 2] = c[2];
+                }
+            }
+        }
+    }
+
+    pub fn apply_post_processing(&mut self, post: PostProcessSettings) {
+        apply_post_processing_rgb(&mut self.rgb, self.width, self.height, post);
     }
 
     pub fn draw_world_tri(
@@ -228,6 +347,7 @@ impl FrameBuffer {
                 x: p0[0],
                 y: p0[1],
                 z: p0[2],
+                wy: tri.v0[1],
                 r: tri.c0[0] as f32,
                 g: tri.c0[1] as f32,
                 b: tri.c0[2] as f32,
@@ -238,6 +358,7 @@ impl FrameBuffer {
                 x: p1[0],
                 y: p1[1],
                 z: p1[2],
+                wy: tri.v1[1],
                 r: tri.c1[0] as f32,
                 g: tri.c1[1] as f32,
                 b: tri.c1[2] as f32,
@@ -248,6 +369,7 @@ impl FrameBuffer {
                 x: p2[0],
                 y: p2[1],
                 z: p2[2],
+                wy: tri.v2[1],
                 r: tri.c2[0] as f32,
                 g: tri.c2[1] as f32,
                 b: tri.c2[2] as f32,
@@ -280,6 +402,7 @@ impl FrameBuffer {
                         x: a.x + (b.x - a.x) * frac,
                         y: a.y + (b.y - a.y) * frac,
                         z: NEAR_Z,
+                        wy: a.wy + (b.wy - a.wy) * frac,
                         r: a.r + (b.r - a.r) * frac,
                         g: a.g + (b.g - a.g) * frac,
                         b: a.b + (b.b - a.b) * frac,
@@ -345,21 +468,21 @@ impl FrameBuffer {
 
         // OSRS front-facing check from Model.java: (x0 - x1)*(y2 - y1) - (x2 - x1)*(y0 - y1) > 0  <=>  area < 0
         let (
-            x0, y0, z0, inv_z0, r0, g0, b0, uz0, vz0,
-            x1, y1, z1, inv_z1, r1, g1, b1, uz1, vz1,
-            x2, y2, z2, inv_z2, r2, g2, b2, uz2, vz2,
+            x0, y0, z0, wy0, inv_z0, r0, g0, b0, uz0, vz0,
+            x1, y1, z1, wy1, inv_z1, r1, g1, b1, uz1, vz1,
+            x2, y2, z2, wy2, inv_z2, r2, g2, b2, uz2, vz2,
         ) = if area < 0.0 {
             area = -area;
             (
-                x0, y0, a.z, inv0, a.r, a.g, a.b, a.u * inv0, a.v * inv0,
-                x2, y2, c.z, inv2, c.r, c.g, c.b, c.u * inv2, c.v * inv2,
-                x1, y1, b.z, inv1, b.r, b.g, b.b, b.u * inv1, b.v * inv1,
+                x0, y0, a.z, a.wy, inv0, a.r, a.g, a.b, a.u * inv0, a.v * inv0,
+                x2, y2, c.z, c.wy, inv2, c.r, c.g, c.b, c.u * inv2, c.v * inv2,
+                x1, y1, b.z, b.wy, inv1, b.r, b.g, b.b, b.u * inv1, b.v * inv1,
             )
         } else if double_sided {
             (
-                x0, y0, a.z, inv0, a.r, a.g, a.b, a.u * inv0, a.v * inv0,
-                x1, y1, b.z, inv1, b.r, b.g, b.b, b.u * inv1, b.v * inv1,
-                x2, y2, c.z, inv2, c.r, c.g, c.b, c.u * inv2, c.v * inv2,
+                x0, y0, a.z, a.wy, inv0, a.r, a.g, a.b, a.u * inv0, a.v * inv0,
+                x1, y1, b.z, b.wy, inv1, b.r, b.g, b.b, b.u * inv1, b.v * inv1,
+                x2, y2, c.z, c.wy, inv2, c.r, c.g, c.b, c.u * inv2, c.v * inv2,
             )
         } else {
             return;
@@ -391,16 +514,48 @@ impl FrameBuffer {
         let mut w2_row = (x1 - x0) * (py_start - y0) - (y1 - y0) * (px_start - x0);
 
         let inv_fog = 1.0 / (fog_end - fog_start).max(1.0);
+        let edge_fog_start = fog_end * 0.85;
+        let inv_edge_fog = 1.0 / (fog_end * 0.15).max(1.0);
+        let gf_op = self.ground_fog_opacity;
+        let gf_start = self.ground_fog_start;
+        let inv_gf_span = 1.0 / (self.ground_fog_end - self.ground_fog_start);
+        let bright_tex_scale = if self.bright_textures { 1.18 } else { 1.0 };
         let sky_r = self.sky[0] as f32;
         let sky_g = self.sky[1] as f32;
         let sky_b = self.sky[2] as f32;
+        let gf_r = self.ground_fog_rgb[0] as f32;
+        let gf_g = self.ground_fog_rgb[1] as f32;
+        let gf_b = self.ground_fog_rgb[2] as f32;
         let opacity = if transparent {
             (255 - alpha) as f32 / 255.0
         } else {
             1.0
         };
 
+        let compute_dist_fog = |z: f32| -> f32 {
+            if let Some(ref lut) = self.exp_fog_lut {
+                let d1 = if z > edge_fog_start {
+                    ((z - edge_fog_start) * inv_edge_fog).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let d2 = if z > fog_start {
+                    let norm = ((z - fog_start) * inv_fog).clamp(0.0, 3.0);
+                    let li = ((norm * (255.0 / 3.0)) as usize).min(255);
+                    lut[li]
+                } else {
+                    0.0
+                };
+                d1.max(d2)
+            } else if z > fog_start {
+                ((z - fog_start) * inv_fog).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+
         let width_usize = self.width;
+        let height_usize = self.height;
         if let Some((tp, anim_u, anim_v)) = tex {
             let tpix = &tp.pixels;
             for py in min_y..=max_y {
@@ -408,6 +563,11 @@ impl FrameBuffer {
                 let mut w1 = w1_row;
                 let mut w2 = w2_row;
                 let row_off = (py as usize) * width_usize;
+                let grid_y = self
+                    .sky_fog_grid
+                    .as_ref()
+                    .map(|&(_, gh, _)| ((py as usize) * gh / height_usize).min(gh - 1))
+                    .unwrap_or(0);
 
                 for px in min_x..=max_x {
                     if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
@@ -425,20 +585,41 @@ impl FrameBuffer {
                             let ty = ((v * 128.0).floor() as i32) & 127;
                             let [tr, tg, tb, ta] = tpix[(ty as usize) * 128 + (tx as usize)];
                             if ta > 0 {
-                                // `r0/r1/r2` carry vertex luminance (0..255 where 255 = full texel brightness)
-                                let shade = (l0 * r0 + l1 * r1 + l2 * r2) * (1.0 / 255.0);
-                                let mut r = tr as f32 * shade;
-                                let mut g = tg as f32 * shade;
-                                let mut b = tb as f32 * shade;
+                                // `r/g/b` carry RGB vertex tint/luminance (grayscale in Vanilla, colored lighting in 117 HD)
+                                let sr = ((l0 * r0 + l1 * r1 + l2 * r2) * (1.0 / 255.0) * bright_tex_scale).min(1.18);
+                                let sg = ((l0 * g0 + l1 * g1 + l2 * g2) * (1.0 / 255.0) * bright_tex_scale).min(1.18);
+                                let sb = ((l0 * b0 + l1 * b1 + l2 * b2) * (1.0 / 255.0) * bright_tex_scale).min(1.18);
+                                let mut r = tr as f32 * sr;
+                                let mut g = tg as f32 * sg;
+                                let mut b = tb as f32 * sb;
 
-                                if z > fog_start {
-                                    let f = ((z - fog_start) * inv_fog).clamp(0.0, 1.0);
-                                    r += (sky_r - r) * f;
-                                    g += (sky_g - g) * f;
-                                    b += (sky_b - b) * f;
+                                if gf_op > 0.001 {
+                                    let wy = l0 * wy0 + l1 * wy1 + l2 * wy2;
+                                    let g_raw = (1.0 - ((wy - gf_start) * inv_gf_span).clamp(0.0, 1.0)) * gf_op;
+                                    let close_fade = ((z - 350.0) * (1.0 / 2000.0)).clamp(0.0, 1.0);
+                                    let gf = g_raw * close_fade;
+                                    if gf > 0.001 {
+                                        r += (gf_r - r) * gf;
+                                        g += (gf_g - g) * gf;
+                                        b += (gf_b - b) * gf;
+                                    }
                                 }
 
+                                let df = compute_dist_fog(z);
                                 let p3 = idx * 3;
+                                if df > 0.0005 {
+                                    let (fr, fg, fb_c) = if let Some((gw, _, ref grid)) = self.sky_fog_grid {
+                                        let gx = ((px as usize) * gw / width_usize).min(gw - 1);
+                                        let goff = (grid_y * gw + gx) * 3;
+                                        (grid[goff] as f32, grid[goff + 1] as f32, grid[goff + 2] as f32)
+                                    } else {
+                                        (sky_r, sky_g, sky_b)
+                                    };
+                                    r += (fr - r) * df;
+                                    g += (fg - g) * df;
+                                    b += (fb_c - b) * df;
+                                }
+
                                 if transparent || ta < 255 {
                                     let eff_op = opacity * (ta as f32 / 255.0);
                                     let inv_op = 1.0 - eff_op;
@@ -478,6 +659,11 @@ impl FrameBuffer {
             let mut w1 = w1_row;
             let mut w2 = w2_row;
             let row_off = (py as usize) * width_usize;
+            let grid_y = self
+                .sky_fog_grid
+                .as_ref()
+                .map(|&(_, gh, _)| ((py as usize) * gh / height_usize).min(gh - 1))
+                .unwrap_or(0);
 
             for px in min_x..=max_x {
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
@@ -492,14 +678,33 @@ impl FrameBuffer {
                         let mut g = l0 * g0 + l1 * g1 + l2 * g2;
                         let mut b = l0 * b0 + l1 * b1 + l2 * b2;
 
-                        if z > fog_start {
-                            let f = ((z - fog_start) * inv_fog).clamp(0.0, 1.0);
-                            r += (sky_r - r) * f;
-                            g += (sky_g - g) * f;
-                            b += (sky_b - b) * f;
+                        if gf_op > 0.001 {
+                            let wy = l0 * wy0 + l1 * wy1 + l2 * wy2;
+                            let g_raw = (1.0 - ((wy - gf_start) * inv_gf_span).clamp(0.0, 1.0)) * gf_op;
+                            let close_fade = ((z - 350.0) * (1.0 / 2000.0)).clamp(0.0, 1.0);
+                            let gf = g_raw * close_fade;
+                            if gf > 0.001 {
+                                r += (gf_r - r) * gf;
+                                g += (gf_g - g) * gf;
+                                b += (gf_b - b) * gf;
+                            }
                         }
 
+                        let df = compute_dist_fog(z);
                         let p3 = idx * 3;
+                        if df > 0.0005 {
+                            let (fr, fg, fb_c) = if let Some((gw, _, ref grid)) = self.sky_fog_grid {
+                                let gx = ((px as usize) * gw / width_usize).min(gw - 1);
+                                let goff = (grid_y * gw + gx) * 3;
+                                (grid[goff] as f32, grid[goff + 1] as f32, grid[goff + 2] as f32)
+                            } else {
+                                (sky_r, sky_g, sky_b)
+                            };
+                            r += (fr - r) * df;
+                            g += (fg - g) * df;
+                            b += (fb_c - b) * df;
+                        }
+
                         if transparent {
                             let inv_op = 1.0 - opacity;
                             self.rgb[p3] = (r * opacity + self.rgb[p3] as f32 * inv_op) as u8;

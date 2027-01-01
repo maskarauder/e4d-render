@@ -77,13 +77,14 @@ The compiled binary is written to `target/release/e4d-render` (`target\release\e
 - **macOS:** Double-click **`start-macos.command`** *(if Gatekeeper prompts on an unsigned macOS binary, right-click → Open, or run `xattr -dr com.apple.quarantine .` in the extracted folder)*.
 - **Linux:** Run `./e4d-render`.
 
-On first launch, `quickstart` walks you through two quick prompts:
+On first launch, `quickstart` walks you through three quick prompts:
 1. **Your Discord webhook URL** — saved privately in `%APPDATA%\e4d-render\config.json` (Windows), `~/Library/Application Support/e4d-render/config.json` (macOS), or `~/.config/e4d-render/config.json` (Linux, mode `0600`).
 2. **Start automatically in the background when you sign in? `[Y/n]`** — defaults to **Yes** (press `n` or pass `--no-autostart` to opt out):
    - **Windows:** Adds a per-user Startup App (`HKCU\...\Run\e4d-render`, also toggleable in **Windows Settings → Apps → Startup**) that runs silently with no console window and logs to `%APPDATA%\e4d-render\e4d-render.log`.
    - **macOS:** Installs a per-user LaunchAgent in `~/Library/LaunchAgents/`.
    - **Linux:** Installs a `systemd --user` service (or XDG `~/.config/autostart/e4d-render.desktop`).
    - Change anytime with `e4d-render autostart enable`, `e4d-render autostart disable`, or `e4d-render autostart status`.
+3. **Would you like to use your GPU/117 HD settings? `[y/N]`** — defaults to **No** (classic OSRS software look; opt in with `y` or `--use-graphics-settings`, or opt out with `--no-graphics-settings`). When enabled, `e4d-render` reads your active RuneLite profile's GPU / 117 HD visual settings (draw distance, smooth distance & ground fog, per-area atmospheric lighting, day/night cycle with sun/moon/stars, seasonal Winter snow & Autumn foliage, and color grading) — note this may use slightly more CPU per clip while still using **0% GPU**.
 
 It then prints your local Dink webhook URL (also saved in `dink-url.txt` next to `config.json`):
 
@@ -132,6 +133,9 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
   - Post-job heavy RAM cache trimming (~80 MiB idle RAM) and automatic 1 GiB disk cache pruning.
   - Bounded job queue with automatic PNG screenshot fallback if a render ever fails or times out.
 - **Full `.e4d` format support (`src/e4d.rs`):** Reads both raw binary `E4D v1` containers (`binary-v1` motion) and gzipped NDJSON (`mccr/0.1`, `e4d.spatial/1`, `e4d.osrs/7`) with strict decompression limits. Supports multi-scene transitions (`mccr.scene`), flat bridges and under-bridge scenery, Sailing boats (`osrs.boat` decks, hulls, facilities, `osrs.motion.boats`, and `scope: "gone"` lifetimes), other players, dynamic NPC variants, ground items, floor/actor spotanims, and pitched parabolic projectiles.
+- **Optional RuneLite GPU / 117 HD visual mode (`src/graphics.rs`):**
+  - Reads your active RuneLite profile (`~/.runelite/profiles2/`) on demand when opted in (`--use-graphics-settings` or `"graphics": { "enabled": true }` in `config.json`).
+  - Supports **GPU plugin** draw distance, smooth fog, bright textures, and `osrs.skybox` meshes, plus **117 HD** per-area atmospheric lighting (200 BSD-2-Clause environments), real-time & preset day/night cycles (sun glow, moon disk, starfield), ground fog, seasonal themes (Winter snow, Autumn meadows & varied autumn tree canopies), and saturation/contrast/color-filter grading (all on CPU with 0% GPU).
 - **Authentic OSRS 3D rendering (`src/cache/`, `src/scene.rs`, `src/raster.rs`):**
   - On-demand [OpenRS2 Archive](https://archive.openrs2.org/) client that resolves each clip's `cache_revision` automatically (including after Wednesday OSRS updates).
   - Classic vertex/bone animations (`tt == 0..3`), face alpha animations (`tt == 5`, e.g., level-up fireworks), Maya skeletal animations (`Animaya`), model face-priority z-biasing, and Index 9 perspective-correct UV textures with scrolling lava/rivers/currents.

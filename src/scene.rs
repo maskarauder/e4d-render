@@ -7,6 +7,11 @@ use crate::cache::{AssetStore, TexturePixels};
 use crate::e4d::{
     Appearance, BoatData, BoatPlacement, Recording, SceneData, SceneryEvent, TerrainData, TileEntry,
 };
+use crate::graphics::{
+    apply_seasonal_foliage_to_model, apply_seasonal_tile_hsl, is_foliage_object_name,
+    resolve_scene_graphics, tint_seasonal_foliage_texture, ActiveRenderer, ResolvedGraphicsProfile,
+    ResolvedSceneGraphics, SceneLighting, SeasonalTheme,
+};
 use crate::hud::HudRenderer;
 use crate::raster::{Camera, FrameBuffer, OverlayBadge, WorldTri};
 
@@ -93,8 +98,9 @@ impl Default for CameraConfig {
     }
 }
 
-type SceneryMeshCache = Mutex<HashMap<(u32, i32, i32), Option<Arc<LitModel>>>>;
-type AnimSceneryMeshCache = Mutex<HashMap<(u32, i32, i32, i32, i32), Option<Arc<LitModel>>>>;
+type SceneryMeshCache = Mutex<HashMap<(usize, u32, i32, i32, u8), Option<Arc<LitModel>>>>;
+type AnimSceneryMeshCache =
+    Mutex<HashMap<(usize, u32, i32, i32, i32, i32, u8), Option<Arc<LitModel>>>>;
 type NpcBaseCache = Mutex<HashMap<u32, Option<Arc<(ModelData, i32, i32)>>>>;
 type SpotAnimMeshCache = Mutex<HashMap<(u32, i32), Option<Arc<LitModel>>>>;
 type FrameTextureMap = HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>>;
@@ -104,9 +110,13 @@ pub struct SceneRenderer<'a> {
     pub assets: &'a AssetStore,
     pub palette: Vec<[u8; 3]>,
     terrain_by_scene: Vec<[Vec<WorldTri>; 4]>,
-    /// `(obj_id, obj_type, orientation)` -> pre-lit static scenery mesh
+    /// Per-scene resolved GPU / 117 HD environment, sky dome, lighting, fog, and seasonal settings.
+    scene_graphics: Vec<ResolvedSceneGraphics>,
+    /// Per-scene pre-tinted seasonal foliage textures (`tex_id -> TexturePixels`, built once per scene).
+    seasonal_textures: Vec<HashMap<i16, Arc<TexturePixels>>>,
+    /// `(scene_idx, obj_id, obj_type, orientation, foliage_variant)` -> pre-lit static scenery mesh
     scenery_cache: SceneryMeshCache,
-    /// `(obj_id, obj_type, orientation, anim_id, frame_key)` -> pre-lit animated scenery mesh (e.g. boat sails/hooks, windmills)
+    /// `(scene_idx, obj_id, obj_type, orientation, anim_id, frame_key, foliage_variant)` -> pre-lit animated scenery mesh
     anim_scenery_cache: AnimSceneryMeshCache,
     /// Active scenery objects per scene grouped for fast per-frame iteration
     scenery_by_scene: Vec<Vec<Vec<SceneryEvent>>>,
@@ -133,19 +143,68 @@ enum SceneryAnim {
 
 impl<'a> SceneRenderer<'a> {
     pub fn build(rec: &'a Recording, assets: &'a AssetStore, show_hud: bool) -> Self {
+        Self::build_with_graphics(rec, assets, show_hud, ResolvedGraphicsProfile::vanilla())
+    }
+
+    pub fn build_with_graphics(
+        rec: &'a Recording,
+        assets: &'a AssetStore,
+        show_hud: bool,
+        graphics: ResolvedGraphicsProfile,
+    ) -> Self {
         let palette = build_hsl_palette(0.75);
         let mut terrain_by_scene = Vec::with_capacity(rec.scenes.len());
         let mut scenery_by_scene = Vec::with_capacity(rec.scenes.len());
+        let mut scene_graphics = Vec::with_capacity(rec.scenes.len());
+        let mut seasonal_textures = Vec::with_capacity(rec.scenes.len());
         for scene in &rec.scenes {
-            terrain_by_scene.push(build_terrain_mesh(&scene.terrain, &palette, assets));
+            let (wx, wy, plane) = scene
+                .actors
+                .get("player")
+                .and_then(|tr| tr.motion.first().or_else(|| tr.poses.first()))
+                .map(|s| (s.x.floor() as i32, s.y.floor() as i32, s.plane))
+                .unwrap_or((scene.base_x + 52, scene.base_y + 52, 0));
+            let sgfx = resolve_scene_graphics(
+                &graphics,
+                wx,
+                wy,
+                plane,
+                scene.instance,
+                rec.sky_color,
+                &rec.place_id,
+            );
+            terrain_by_scene.push(build_terrain_mesh(&scene.terrain, &palette, assets, &sgfx));
             let mut tracks: Vec<Vec<SceneryEvent>> = scene.objects.values().cloned().collect();
             for track in &mut tracks {
                 track.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
             }
             scenery_by_scene.push(tracks);
+
+            // Pre-tint seasonal foliage textures once per scene (zero per-frame overhead).
+            let mut stex = HashMap::new();
+            if sgfx.allow_seasonal_foliage
+                && matches!(sgfx.seasonal_theme, SeasonalTheme::Autumn | SeasonalTheme::Winter)
+            {
+                for &tid in &[8i16, 30, 33, 41, 60, 89, 90, 211, 212, 213, 214] {
+                    if let Some(tp) = assets.texture_pixels(tid as u32) {
+                        stex.insert(
+                            tid,
+                            Arc::new(TexturePixels {
+                                pixels: tint_seasonal_foliage_texture(&tp.pixels, &sgfx),
+                                anim_direction: tp.anim_direction,
+                                anim_speed: tp.anim_speed,
+                            }),
+                        );
+                    }
+                }
+            }
+            seasonal_textures.push(stex);
+            scene_graphics.push(sgfx);
         }
 
         let sky_rgb = resolve_sky_rgb(rec.sky_color, &rec.place_id, rec.scenes[0].instance);
+        let default_fog_start = scene_graphics.first().map(|g| g.fog_start).unwrap_or(2800.0);
+        let default_fog_end = scene_graphics.first().map(|g| g.fog_end).unwrap_or(5800.0);
 
         let hud = if show_hud {
             HudRenderer::build(rec)
@@ -158,6 +217,8 @@ impl<'a> SceneRenderer<'a> {
             assets,
             palette,
             terrain_by_scene,
+            scene_graphics,
+            seasonal_textures,
             scenery_cache: Mutex::new(HashMap::new()),
             anim_scenery_cache: Mutex::new(HashMap::new()),
             scenery_by_scene,
@@ -166,8 +227,8 @@ impl<'a> SceneRenderer<'a> {
             spotanim_cache: Mutex::new(HashMap::new()),
             ground_item_cache: Mutex::new(HashMap::new()),
             sky_rgb,
-            fog_start: 2800.0,
-            fog_end: 5800.0,
+            fog_start: default_fog_start,
+            fog_end: default_fog_end,
             show_hud,
             hud,
         }
@@ -590,17 +651,65 @@ impl<'a> SceneRenderer<'a> {
     pub fn render_frame(&self, t: f64, width: usize, height: usize, cfg: &CameraConfig) -> Vec<u8> {
         let scene_idx = self.rec.scene_index_at(t);
         let scene = &self.rec.scenes[scene_idx];
+        let scene_gfx = &self.scene_graphics[scene_idx];
         let terrain_by_plane = &self.terrain_by_scene[scene_idx];
         let scenery_tracks = &self.scenery_by_scene[scene_idx];
 
         let cam = self.camera_at(t, width, height, cfg);
-        let sky_rgb = self.sky_rgb_at(t, scene);
-        let mut fb = FrameBuffer::new(width, height, sky_rgb);
+        let sky_rgb = if scene_gfx.renderer == ActiveRenderer::Hd117 {
+            scene_gfx.fog_rgb
+        } else {
+            self.sky_rgb_at(t, scene)
+        };
+        let mut fb = FrameBuffer::new_with_graphics(width, height, sky_rgb, &cam, scene_gfx);
         let mut transparent: Vec<(f32, WorldTri)> = Vec::with_capacity(1024);
+
+        let fog_start = scene_gfx.fog_start;
+        let fog_end = scene_gfx.fog_end;
+        let lighting = scene_gfx.lighting.as_ref();
+
+        // 0. Optional captured 3D OSRS skybox mesh (`osrs.skybox`) when GPU/117 HD is active
+        //    and no procedural daylight sky dome overrides it.
+        if scene_gfx.renderer != ActiveRenderer::Vanilla
+            && !scene_gfx.hide_vanilla_skybox
+            && scene_gfx.sky_dome.is_none()
+            && !scene.skyboxes.is_empty()
+        {
+            let sb_idx = scene.skyboxes.partition_point(|(st, _)| *st <= t);
+            if let Some((_, Some(mesh))) = sb_idx.checked_sub(1).and_then(|i| scene.skyboxes.get(i)) {
+                let far_clip = (fog_end * 4.0).max(40_000.0);
+                for (fi, &[ia, ib, ic]) in mesh.indices.iter().enumerate() {
+                    let alpha = mesh.face_alphas.get(fi).copied().unwrap_or(0);
+                    if alpha == 255 {
+                        continue;
+                    }
+                    let pa = mesh.positions[ia];
+                    let pb = mesh.positions[ib];
+                    let pc = mesh.positions[ic];
+                    let [ha, hb, hc] = mesh.face_hsl[fi];
+                    let tri = WorldTri {
+                        v0: [cam.x + pa[0], cam.y + pa[1], cam.z + pa[2]],
+                        v1: [cam.x + pb[0], cam.y + pb[1], cam.z + pb[2]],
+                        v2: [cam.x + pc[0], cam.y + pc[1], cam.z + pc[2]],
+                        c0: self.palette[(ha as usize) & 0xFFFF],
+                        c1: self.palette[(hb as usize) & 0xFFFF],
+                        c2: self.palette[(hc as usize) & 0xFFFF],
+                        alpha: 0,
+                        tex_id: -1,
+                        uv0: [0.0, 0.0],
+                        uv1: [0.0, 0.0],
+                        uv2: [0.0, 0.0],
+                    };
+                    fb.draw_world_tri(&cam, &tri, true, far_clip, far_clip + 1.0);
+                }
+                // Clear depth so world geometry always renders cleanly in front of the skybox.
+                fb.depth.fill(f32::INFINITY);
+            }
+        }
 
         let focus_x = cam.x;
         let focus_z = cam.z;
-        let cull_radius_sq = (self.fog_end + 600.0) * (self.fog_end + 600.0);
+        let cull_radius_sq = (fog_end + 600.0) * (fog_end + 600.0);
 
         let player_sample = scene
             .actors
@@ -631,9 +740,13 @@ impl<'a> SceneRenderer<'a> {
             }
         }
 
-        // Per-frame texture cache (avoids mutex contention across rayon worker threads and
-        // precomputes animated UV scroll offsets once per texture per frame).
+        // Per-frame texture cache (pre-seeded with any pre-tinted seasonal foliage textures so
+        // both terrain and scenery models use them with zero per-frame tinting cost).
         let mut frame_textures: FrameTextureMap = HashMap::new();
+        for (&tid, tp) in &self.seasonal_textures[scene_idx] {
+            let (du, dv) = tp.anim_uv_offset(t);
+            frame_textures.insert(tid, Some((Arc::clone(tp), du, dv)));
+        }
         let resolve_tex =
             |tex_id: i16, cache: &mut FrameTextureMap| -> Option<(Arc<TexturePixels>, f32, f32)> {
             if tex_id < 0 {
@@ -689,18 +802,19 @@ impl<'a> SceneRenderer<'a> {
                 }
                 let tex = resolve_tex(tri.tex_id, &mut frame_textures);
                 let tex_ref = tex.as_ref().map(|(tp, du, dv)| (tp.as_ref(), *du, *dv));
-                fb.draw_world_tri_tex(&cam, tri, tex_ref, true, self.fog_start, self.fog_end);
+                fb.draw_world_tri_tex(&cam, tri, tex_ref, true, fog_start, fog_end);
             }
         }
 
         // 1b. Sailing boats (`osrs.boat` deck floor tiles, hull, sails, salvaging hooks, and facilities)
         for &(boat, ref placement) in &active_boats {
             if !boat.terrain.tiles.is_empty() {
-                let deck_tris = build_boat_floor_tris(boat, placement, &self.palette, self.assets);
+                let deck_tris =
+                    build_boat_floor_tris(boat, placement, &self.palette, self.assets, scene_gfx);
                 for tri in &deck_tris {
                     let tex = resolve_tex(tri.tex_id, &mut frame_textures);
                     let tex_ref = tex.as_ref().map(|(tp, du, dv)| (tp.as_ref(), *du, *dv));
-                    fb.draw_world_tri_tex(&cam, tri, tex_ref, true, self.fog_start, self.fog_end);
+                    fb.draw_world_tri_tex(&cam, tri, tex_ref, true, fog_start, fog_end);
                 }
             }
             if let Some(look) = boat.look_at(t) {
@@ -727,15 +841,17 @@ impl<'a> SceneRenderer<'a> {
                     };
                     let lit = if eff_anim >= 0 {
                         self.get_scenery_model_animated(
+                            scene_idx,
                             ev.id,
                             ev.obj_type,
                             ev.orientation,
                             &def,
                             eff_anim,
                             t,
+                            0,
                         )
                     } else {
-                        self.get_scenery_model(ev.id, ev.obj_type, ev.orientation, &def)
+                        self.get_scenery_model(scene_idx, ev.id, ev.obj_type, ev.orientation, &def, 0)
                     };
                     if let Some(lit) = lit {
                         submit_lit_model(
@@ -750,8 +866,9 @@ impl<'a> SceneRenderer<'a> {
                             &mut frame_textures,
                             self.assets,
                             t,
-                            self.fog_start,
-                            self.fog_end,
+                            fog_start,
+                            fog_end,
+                            None,
                         );
                     }
                 }
@@ -793,6 +910,11 @@ impl<'a> SceneRenderer<'a> {
             if dx * dx + dz * dz > cull_radius_sq {
                 continue;
             }
+            let foliage_variant = if scene_gfx.allow_seasonal_foliage && is_foliage_object_name(&def.name) {
+                (((ev.x.wrapping_mul(73_856_093)) ^ (ev.y.wrapping_mul(19_349_663))) & 3) as u8
+            } else {
+                0
+            };
             let eff_anim = if ev.animation >= 0 {
                 ev.animation
             } else {
@@ -800,15 +922,24 @@ impl<'a> SceneRenderer<'a> {
             };
             let lit = if eff_anim >= 0 {
                 self.get_scenery_model_animated(
+                    scene_idx,
                     ev.id,
                     ev.obj_type,
                     ev.orientation,
                     &def,
                     eff_anim,
                     t,
+                    foliage_variant,
                 )
             } else {
-                self.get_scenery_model(ev.id, ev.obj_type, ev.orientation, &def)
+                self.get_scenery_model(
+                    scene_idx,
+                    ev.id,
+                    ev.obj_type,
+                    ev.orientation,
+                    &def,
+                    foliage_variant,
+                )
             };
             let Some(lit) = lit else {
                 continue;
@@ -819,6 +950,7 @@ impl<'a> SceneRenderer<'a> {
                 scene.terrain.surface_height(cx_tile, cy_tile, ev.plane) - (def.raise as f32)
             };
 
+            // World scenery models are already pre-shaded with `scene_gfx.lighting` inside `scenery_cache`.
             submit_lit_model(
                 &lit,
                 wx as f32,
@@ -831,8 +963,9 @@ impl<'a> SceneRenderer<'a> {
                 &mut frame_textures,
                 self.assets,
                 t,
-                self.fog_start,
-                self.fog_end,
+                fog_start,
+                fog_end,
+                None,
             );
         }
 
@@ -871,8 +1004,9 @@ impl<'a> SceneRenderer<'a> {
                             &mut frame_textures,
                             self.assets,
                             t,
-                            self.fog_start,
-                            self.fog_end,
+                            fog_start,
+                            fog_end,
+                            lighting,
                         );
                     }
                 }
@@ -986,12 +1120,13 @@ impl<'a> SceneRenderer<'a> {
                     &mut frame_textures,
                     self.assets,
                     t,
-                    self.fog_start,
-                    self.fog_end,
+                    fog_start,
+                    fog_end,
+                    lighting,
                 );
             }
 
-            // Actor-attached spotanim (level-up fireworks, Vengeance, freezes, teleports)
+            // Actor-attached spotanim (level-up fireworks, Vengeance, freezes, teleports — self-lit so glows pop at night)
             if let Some(ag) = scene.actors.get(c.aid).and_then(|tr| tr.active_graphic(t)) {
                 let dt = (t - ag.start_t).max(0.0);
                 if let Some(glit) = self.get_spotanim_model_timed(ag.id, dt, 0, false) {
@@ -1007,8 +1142,9 @@ impl<'a> SceneRenderer<'a> {
                         &mut frame_textures,
                         self.assets,
                         t,
-                        self.fog_start,
-                        self.fog_end,
+                        fog_start,
+                        fog_end,
+                        None,
                     );
                 }
             }
@@ -1044,8 +1180,9 @@ impl<'a> SceneRenderer<'a> {
                     &mut frame_textures,
                     self.assets,
                     t,
-                    self.fog_start,
-                    self.fog_end,
+                    fog_start,
+                    fog_end,
+                    None,
                 );
             }
         }
@@ -1114,10 +1251,17 @@ impl<'a> SceneRenderer<'a> {
                     &mut frame_textures,
                     self.assets,
                     t,
-                    self.fog_start,
-                    self.fog_end,
+                    fog_start,
+                    fog_end,
+                    None,
                 );
             }
+        }
+
+        // 4c. Fill any uncovered background sky pixels (`depth == INFINITY`) with full-resolution
+        //     117 HD sky dome (sun disk, moon disk, starfield) right before transparent blending.
+        if let Some(ref dome) = scene_gfx.sky_dome {
+            fb.fill_sky_dome_background(&cam, dome);
         }
 
         // 5. Transparent pass (sorted far-to-near)
@@ -1125,8 +1269,11 @@ impl<'a> SceneRenderer<'a> {
         for (_, tri) in &transparent {
             let tex = resolve_tex(tri.tex_id, &mut frame_textures);
             let tex_ref = tex.as_ref().map(|(tp, du, dv)| (tp.as_ref(), *du, *dv));
-            fb.draw_world_tri_transparent_tex(&cam, tri, tex_ref, self.fog_start, self.fog_end);
+            fb.draw_world_tri_transparent_tex(&cam, tri, tex_ref, fog_start, fog_end);
         }
+
+        // 5b. 117 HD / GPU color grading & dithering (applied to 3D world BEFORE crisp 2D overlays & HUD)
+        fb.apply_post_processing(scene_gfx.post);
 
         // 6. 2D Overlays: Authentic OSRS Overhead Prayer / PK Icons (Index 8 groups 440/439)
         //    followed by Hitsplats (Index 2/32 + Index 8/13) so hitsplats are never obscured by icons.
@@ -1387,36 +1534,42 @@ impl<'a> SceneRenderer<'a> {
 
     fn get_scenery_model(
         &self,
+        scene_idx: usize,
         id: u32,
         obj_type: i32,
         orientation: i32,
         def: &ObjectDef,
+        foliage_variant: u8,
     ) -> Option<Arc<LitModel>> {
-        let key = (id, obj_type, orientation);
+        let key = (scene_idx, id, obj_type, orientation, foliage_variant);
         if let Some(v) = self.scenery_cache.lock().unwrap().get(&key) {
             return v.clone();
         }
+        let scene_gfx = self.scene_graphics.get(scene_idx);
         let built = self
-            .build_scenery_model(def, obj_type, orientation, None)
+            .build_scenery_model(def, obj_type, orientation, None, scene_gfx, foliage_variant as u32)
             .map(Arc::new);
         self.scenery_cache.lock().unwrap().insert(key, built.clone());
         built
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_scenery_model_animated(
         &self,
+        scene_idx: usize,
         id: u32,
         obj_type: i32,
         orientation: i32,
         def: &ObjectDef,
         anim_id: i32,
         t: f64,
+        foliage_variant: u8,
     ) -> Option<Arc<LitModel>> {
         let Some(seq) = (anim_id >= 0)
             .then(|| self.assets.sequence(anim_id as u32))
             .flatten()
         else {
-            return self.get_scenery_model(id, obj_type, orientation, def);
+            return self.get_scenery_model(scene_idx, id, obj_type, orientation, def, foliage_variant);
         };
 
         let (frame_key, anim) = if seq.anim_maya_id >= 0 {
@@ -1446,15 +1599,23 @@ impl<'a> SceneRenderer<'a> {
             let frame_idx = chosen % seq.frame_ids.len();
             (frame_idx as i32, SceneryAnim::Classic(seq.frame_ids[frame_idx]))
         } else {
-            return self.get_scenery_model(id, obj_type, orientation, def);
+            return self.get_scenery_model(scene_idx, id, obj_type, orientation, def, foliage_variant);
         };
 
-        let key = (id, obj_type, orientation, anim_id, frame_key);
+        let key = (scene_idx, id, obj_type, orientation, anim_id, frame_key, foliage_variant);
         if let Some(v) = self.anim_scenery_cache.lock().unwrap().get(&key) {
             return v.clone();
         }
+        let scene_gfx = self.scene_graphics.get(scene_idx);
         let built = self
-            .build_scenery_model(def, obj_type, orientation, Some(anim))
+            .build_scenery_model(
+                def,
+                obj_type,
+                orientation,
+                Some(anim),
+                scene_gfx,
+                foliage_variant as u32,
+            )
             .map(Arc::new);
         self.anim_scenery_cache
             .lock()
@@ -1469,6 +1630,8 @@ impl<'a> SceneRenderer<'a> {
         obj_type: i32,
         orientation: i32,
         anim: Option<SceneryAnim>,
+        scene_gfx: Option<&ResolvedSceneGraphics>,
+        foliage_variant: u32,
     ) -> Option<LitModel> {
         if def.object_models.is_empty() {
             return None;
@@ -1551,10 +1714,19 @@ impl<'a> SceneRenderer<'a> {
             &def.retexture_to,
             def.full_recolor,
         );
+        if let Some(sgfx) = scene_gfx {
+            apply_seasonal_foliage_to_model(
+                &mut md.face_colors,
+                md.face_textures.as_deref(),
+                &def.name,
+                foliage_variant,
+                sgfx,
+            );
+        }
         md.scale(def.scale_x, def.scale_height, def.scale_y);
         md.translate(def.offset_x, def.offset_height, def.offset_y);
 
-        Some(md.light(
+        let mut lit = md.light(
             def.ambient + 64,
             def.contrast + 768,
             -50,
@@ -1562,7 +1734,12 @@ impl<'a> SceneRenderer<'a> {
             -50,
             &self.palette,
             |tid| self.texture_avg_hsl(tid),
-        ))
+        );
+        // Pre-apply 117 HD atmospheric/directional lighting once into static scenery cache.
+        if let Some(light) = scene_gfx.and_then(|g| g.lighting.as_ref()) {
+            shade_lit_model_in_place(&mut lit, light);
+        }
+        Some(lit)
     }
 
     fn build_npc_lit(
@@ -2159,6 +2336,7 @@ fn submit_lit_model(
     t: f64,
     fog_start: f32,
     fog_end: f32,
+    lighting: Option<&SceneLighting>,
 ) {
     submit_lit_model_pitched(
         lit,
@@ -2175,6 +2353,7 @@ fn submit_lit_model(
         t,
         fog_start,
         fog_end,
+        lighting,
     );
 }
 
@@ -2194,6 +2373,7 @@ fn submit_lit_model_pitched(
     t: f64,
     fog_start: f32,
     fog_end: f32,
+    lighting: Option<&SceneLighting>,
 ) {
     let ori = (orientation & 2047) as usize;
     let (sin_o, cos_o) = if ori == 0 {
@@ -2267,13 +2447,31 @@ fn submit_lit_model_pitched(
             let v0 = transform(i1);
             let v1 = transform(i2);
             let v2 = transform(i3);
+            let (sc0, sc1, sc2) = if let Some(light) = lighting {
+                let n = tri_world_normal(v0, v1, v2);
+                if tex_id >= 0 {
+                    (
+                        light.shade_texture_rgb(c1[0], n),
+                        light.shade_texture_rgb(c2[0], n),
+                        light.shade_texture_rgb(c3[0], n),
+                    )
+                } else {
+                    (
+                        light.shade_srgb(c1, n),
+                        light.shade_srgb(c2, n),
+                        light.shade_srgb(c3, n),
+                    )
+                }
+            } else {
+                (c1, c2, c3)
+            };
             let tri = WorldTri {
                 v0,
                 v1,
                 v2,
-                c0: c1,
-                c1: c2,
-                c2: c3,
+                c0: sc0,
+                c1: sc1,
+                c2: sc2,
                 alpha,
                 tex_id,
                 uv0: uv1,
@@ -2316,7 +2514,73 @@ fn ground_tex_luminance(hsl: i32) -> [u8; 3] {
     [v, v, v]
 }
 
-fn resolve_ground_color(hsl: i32, texture: i32, palette: &[[u8; 3]], assets: &AssetStore) -> Option<[u8; 3]> {
+#[inline]
+fn tri_world_normal(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [f32; 3] {
+    let e1x = v1[0] - v0[0];
+    let e1y = v1[1] - v0[1];
+    let e1z = v1[2] - v0[2];
+    let e2x = v2[0] - v0[0];
+    let e2y = v2[1] - v0[1];
+    let e2z = v2[2] - v0[2];
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if len > 1e-4 {
+        [nx / len, ny / len, nz / len]
+    } else {
+        [0.0, -1.0, 0.0]
+    }
+}
+
+fn shade_lit_model_in_place(lit: &mut LitModel, light: &SceneLighting) {
+    for f in &mut lit.faces {
+        if f.alpha == 255 {
+            continue;
+        }
+        let v0 = [lit.vx[f.i1], lit.vy[f.i1], lit.vz[f.i1]];
+        let v1 = [lit.vx[f.i2], lit.vy[f.i2], lit.vz[f.i2]];
+        let v2 = [lit.vx[f.i3], lit.vy[f.i3], lit.vz[f.i3]];
+        let n = tri_world_normal(v0, v1, v2);
+        if f.tex_id >= 0 {
+            f.c1 = light.shade_texture_rgb(f.c1[0], n);
+            f.c2 = light.shade_texture_rgb(f.c2[0], n);
+            f.c3 = light.shade_texture_rgb(f.c3[0], n);
+        } else {
+            f.c1 = light.shade_srgb(f.c1, n);
+            f.c2 = light.shade_srgb(f.c2, n);
+            f.c3 = light.shade_srgb(f.c3, n);
+        }
+    }
+}
+
+fn shade_terrain_tri(tri: &mut WorldTri, lighting: Option<&SceneLighting>) {
+    let Some(light) = lighting else {
+        return;
+    };
+    let mut n = tri_world_normal(tri.v0, tri.v1, tri.v2);
+    // Terrain tiles always face upward (`-Y` in OSRS).
+    if n[1] > 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    if tri.tex_id >= 0 {
+        tri.c0 = light.shade_texture_rgb(tri.c0[0], n);
+        tri.c1 = light.shade_texture_rgb(tri.c1[0], n);
+        tri.c2 = light.shade_texture_rgb(tri.c2[0], n);
+    } else {
+        tri.c0 = light.shade_srgb(tri.c0, n);
+        tri.c1 = light.shade_srgb(tri.c1, n);
+        tri.c2 = light.shade_srgb(tri.c2, n);
+    }
+}
+
+fn resolve_ground_color(
+    hsl: i32,
+    texture: i32,
+    palette: &[[u8; 3]],
+    assets: &AssetStore,
+    scene_gfx: Option<&ResolvedSceneGraphics>,
+) -> Option<[u8; 3]> {
     if hsl == 12345678 {
         return None;
     }
@@ -2332,10 +2596,20 @@ fn resolve_ground_color(hsl: i32, texture: i32, palette: &[[u8; 3]], assets: &As
         let final_hsl = ((base_hsl as usize) & 0xFF80) + shaded_lum as usize;
         return Some(palette[final_hsl & 0xFFFF]);
     }
-    Some(palette[(hsl as usize) & 0xFFFF])
+    let eff_hsl = if let Some(sgfx) = scene_gfx {
+        apply_seasonal_tile_hsl(hsl as u16, texture, sgfx) as usize
+    } else {
+        (hsl as usize) & 0xFFFF
+    };
+    Some(palette[eff_hsl])
 }
 
-fn build_terrain_mesh(terrain: &TerrainData, palette: &[[u8; 3]], assets: &AssetStore) -> [Vec<WorldTri>; 4] {
+fn build_terrain_mesh(
+    terrain: &TerrainData,
+    palette: &[[u8; 3]],
+    assets: &AssetStore,
+    scene_gfx: &ResolvedSceneGraphics,
+) -> [Vec<WorldTri>; 4] {
     let mut by_plane: [Vec<WorldTri>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
     for (&(wx, wy, phys_plane), entry) in &terrain.tiles {
@@ -2366,6 +2640,7 @@ fn build_terrain_mesh(terrain: &TerrainData, palette: &[[u8; 3]], assets: &Asset
             |lx, lz, h| [bx + lx, h, bz + lz],
             palette,
             assets,
+            Some(scene_gfx),
             tris,
         );
     }
@@ -2378,9 +2653,15 @@ fn build_boat_floor_tris(
     placement: &BoatPlacement,
     palette: &[[u8; 3]],
     assets: &AssetStore,
+    scene_gfx: &ResolvedSceneGraphics,
 ) -> Vec<WorldTri> {
     let mut tris = Vec::with_capacity(boat.terrain.tiles.len() * 2);
     let max_plane = boat.deck_plane.max(0);
+    // Boat decks should receive atmospheric lighting, never winter snow recoloring.
+    let deck_gfx = ResolvedSceneGraphics {
+        allow_seasonal_snow: false,
+        ..scene_gfx.clone()
+    };
     for (&(lx, ly, plane), entry) in &boat.terrain.tiles {
         if plane > max_plane {
             continue;
@@ -2401,6 +2682,7 @@ fn build_boat_floor_tris(
             },
             palette,
             assets,
+            Some(&deck_gfx),
             &mut tris,
         );
     }
@@ -2413,10 +2695,12 @@ fn emit_tile_tris<F>(
     mut place_vert: F,
     palette: &[[u8; 3]],
     assets: &AssetStore,
+    scene_gfx: Option<&ResolvedSceneGraphics>,
     tris: &mut Vec<WorldTri>,
 ) where
     F: FnMut(f32, f32, f32) -> [f32; 3],
 {
+    let lighting = scene_gfx.and_then(|g| g.lighting.as_ref());
     let [h_sw, h_se, h_ne, h_nw] = corners;
     match entry {
         TileEntry::Paint {
@@ -2439,12 +2723,16 @@ fn emit_tile_tris<F>(
                     *texture as i16,
                 )
             } else {
-                let Some(c_sw) = resolve_ground_color(*sw, *texture, palette, assets) else {
+                let Some(c_sw) = resolve_ground_color(*sw, *texture, palette, assets, scene_gfx)
+                else {
                     return;
                 };
-                let c_se = resolve_ground_color(*se, *texture, palette, assets).unwrap_or(c_sw);
-                let c_ne = resolve_ground_color(*ne, *texture, palette, assets).unwrap_or(c_sw);
-                let c_nw = resolve_ground_color(*nw, *texture, palette, assets).unwrap_or(c_sw);
+                let c_se =
+                    resolve_ground_color(*se, *texture, palette, assets, scene_gfx).unwrap_or(c_sw);
+                let c_ne =
+                    resolve_ground_color(*ne, *texture, palette, assets, scene_gfx).unwrap_or(c_sw);
+                let c_nw =
+                    resolve_ground_color(*nw, *texture, palette, assets, scene_gfx).unwrap_or(c_sw);
                 (c_sw, c_se, c_ne, c_nw, -1i16)
             };
 
@@ -2453,7 +2741,7 @@ fn emit_tile_tris<F>(
             let v_ne = place_vert(128.0, 128.0, h_ne);
             let v_nw = place_vert(0.0, 128.0, h_nw);
 
-            tris.push(WorldTri {
+            let mut t1 = WorldTri {
                 v0: v_sw,
                 v1: v_se,
                 v2: v_ne,
@@ -2465,8 +2753,10 @@ fn emit_tile_tris<F>(
                 uv0: [0.0, 0.0],
                 uv1: [1.0, 0.0],
                 uv2: [1.0, 1.0],
-            });
-            tris.push(WorldTri {
+            };
+            shade_terrain_tri(&mut t1, lighting);
+            tris.push(t1);
+            let mut t2 = WorldTri {
                 v0: v_sw,
                 v1: v_ne,
                 v2: v_nw,
@@ -2478,7 +2768,9 @@ fn emit_tile_tris<F>(
                 uv0: [0.0, 0.0],
                 uv1: [1.0, 1.0],
                 uv2: [0.0, 1.0],
-            });
+            };
+            shade_terrain_tri(&mut t2, lighting);
+            tris.push(t2);
         }
         TileEntry::Shaped {
             shape,
@@ -2532,11 +2824,13 @@ fn emit_tile_tris<F>(
                         tex as i16,
                     )
                 } else {
-                    let Some(c0) = resolve_ground_color(ca, tex, palette, assets) else {
+                    let Some(c0) = resolve_ground_color(ca, tex, palette, assets, scene_gfx) else {
                         continue;
                     };
-                    let c1 = resolve_ground_color(cb, tex, palette, assets).unwrap_or(c0);
-                    let c2 = resolve_ground_color(cc, tex, palette, assets).unwrap_or(c0);
+                    let c1 =
+                        resolve_ground_color(cb, tex, palette, assets, scene_gfx).unwrap_or(c0);
+                    let c2 =
+                        resolve_ground_color(cc, tex, palette, assets, scene_gfx).unwrap_or(c0);
                     (c0, c1, c2, -1i16)
                 };
                 let map_idx = |raw: usize| -> usize {
@@ -2550,7 +2844,7 @@ fn emit_tile_tris<F>(
                 let i1 = map_idx(f_defs[fi * 4 + 2]);
                 let i2 = map_idx(f_defs[fi * 4 + 3]);
                 if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
-                    tris.push(WorldTri {
+                    let mut tri = WorldTri {
                         v0: verts[i0],
                         v1: verts[i1],
                         v2: verts[i2],
@@ -2562,7 +2856,9 @@ fn emit_tile_tris<F>(
                         uv0: uvs[i0],
                         uv1: uvs[i1],
                         uv2: uvs[i2],
-                    });
+                    };
+                    shade_terrain_tri(&mut tri, lighting);
+                    tris.push(tri);
                 }
             }
         }

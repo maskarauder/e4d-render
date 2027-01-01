@@ -10,6 +10,10 @@ use e4d_render::config::{
     LocalWatchConfig, RouteConfig, ServiceConfig,
 };
 use e4d_render::e4d::Recording;
+use e4d_render::graphics::{
+    describe_detected_runelite_graphics, ColorBlindMode, DaylightCycleMode, GraphicsConfig,
+    GraphicsMode, SeasonalTheme,
+};
 use e4d_render::platform::{
     default_desktop_data_dir, default_runelite_clips_dir, detach_background_console_if_needed,
     discover_ffmpeg_binary, ffmpeg_install_hint, launched_in_own_console, write_private_text_file,
@@ -85,6 +89,93 @@ enum CliAutostartAction {
     Disable,
     /// Show current login autostart registration status
     Status,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliGraphicsMode {
+    Auto,
+    Vanilla,
+    Gpu,
+    #[value(name = "117hd", alias = "hd117", alias = "hd")]
+    Hd117,
+}
+
+impl From<CliGraphicsMode> for GraphicsMode {
+    fn from(m: CliGraphicsMode) -> Self {
+        match m {
+            CliGraphicsMode::Auto => GraphicsMode::Auto,
+            CliGraphicsMode::Vanilla => GraphicsMode::Vanilla,
+            CliGraphicsMode::Gpu => GraphicsMode::Gpu,
+            CliGraphicsMode::Hd117 => GraphicsMode::Hd117,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliSeason {
+    Auto,
+    Summer,
+    Autumn,
+    Winter,
+}
+
+impl From<CliSeason> for SeasonalTheme {
+    fn from(s: CliSeason) -> Self {
+        match s {
+            CliSeason::Auto => SeasonalTheme::Automatic,
+            CliSeason::Summer => SeasonalTheme::Summer,
+            CliSeason::Autumn => SeasonalTheme::Autumn,
+            CliSeason::Winter => SeasonalTheme::Winter,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliDaylight {
+    Off,
+    Default,
+    RealTime,
+    Dawn,
+    Sunrise,
+    Day,
+    Sunset,
+    Dusk,
+    Night,
+}
+
+impl From<CliDaylight> for DaylightCycleMode {
+    fn from(d: CliDaylight) -> Self {
+        match d {
+            CliDaylight::Off => DaylightCycleMode::Off,
+            CliDaylight::Default => DaylightCycleMode::Default,
+            CliDaylight::RealTime => DaylightCycleMode::RealTime,
+            CliDaylight::Dawn => DaylightCycleMode::Dawn,
+            CliDaylight::Sunrise => DaylightCycleMode::Sunrise,
+            CliDaylight::Day => DaylightCycleMode::Day,
+            CliDaylight::Sunset => DaylightCycleMode::Sunset,
+            CliDaylight::Dusk => DaylightCycleMode::Dusk,
+            CliDaylight::Night => DaylightCycleMode::Night,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliColorBlind {
+    None,
+    Protanope,
+    Deuteranope,
+    Tritanope,
+}
+
+impl From<CliColorBlind> for ColorBlindMode {
+    fn from(c: CliColorBlind) -> Self {
+        match c {
+            CliColorBlind::None => ColorBlindMode::None,
+            CliColorBlind::Protanope => ColorBlindMode::Protanope,
+            CliColorBlind::Deuteranope => ColorBlindMode::Deuteranope,
+            CliColorBlind::Tritanope => ColorBlindMode::Tritanope,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -177,6 +268,27 @@ enum Commands {
         /// Timestamp in seconds for --dump-png (defaults to clip trigger time or midpoint)
         #[arg(long)]
         dump_time: Option<f64>,
+        /// Read and apply your active RuneLite GPU / 117 HD settings (day/night, seasons, lighting & fog)
+        #[arg(long)]
+        use_graphics_settings: bool,
+        /// Graphics renderer mode override (auto, vanilla, gpu, 117hd)
+        #[arg(long, value_enum)]
+        graphics_mode: Option<CliGraphicsMode>,
+        /// 117 HD seasonal theme override (auto, summer, autumn, winter)
+        #[arg(long, value_enum)]
+        season: Option<CliSeason>,
+        /// 117 HD daylight cycle override (off, default, real-time, dawn, sunrise, day, sunset, dusk, night)
+        #[arg(long, value_enum)]
+        daylight: Option<CliDaylight>,
+        /// Fog depth override (0..100)
+        #[arg(long)]
+        fog_depth: Option<u32>,
+        /// Draw distance override in tiles (25..184)
+        #[arg(long)]
+        draw_distance: Option<u32>,
+        /// Apply colorblind compensation filter (none, protanope, deuteranope, tritanope)
+        #[arg(long, value_enum)]
+        colorblind: Option<CliColorBlind>,
     },
     /// Initialize a new private service configuration with a freshly generated SHA-256 route token
     Init {
@@ -282,6 +394,12 @@ enum Commands {
         /// Opt out of checking for and installing signed GitHub Releases automatically on restart
         #[arg(long)]
         no_autoupdate: bool,
+        /// Enable RuneLite GPU / 117 HD visual settings (day/night cycle, seasonal themes, atmospheric lighting & fog; may use more CPU)
+        #[arg(long, conflicts_with = "no_graphics_settings")]
+        use_graphics_settings: bool,
+        /// Disable RuneLite GPU / 117 HD visual settings and use classic OSRS software rendering
+        #[arg(long, conflicts_with = "use_graphics_settings")]
+        no_graphics_settings: bool,
         /// Run quietly in the background (hides the console window at Windows login and logs to e4d-render.log)
         #[arg(long)]
         background: bool,
@@ -412,6 +530,13 @@ fn main() -> Result<()> {
             cache_id,
             dump_png,
             dump_time,
+            use_graphics_settings,
+            graphics_mode,
+            season,
+            daylight,
+            fog_depth,
+            draw_distance,
+            colorblind,
         } => {
             let (final_w, final_h) = if let Some(ref name) = res {
                 resolve_resolution_preset(name).with_context(|| {
@@ -435,6 +560,17 @@ fn main() -> Result<()> {
                 Some((ts, png_path))
             } else {
                 None
+            };
+
+            let graphics = GraphicsConfig {
+                enabled: use_graphics_settings.then_some(true),
+                mode: graphics_mode.map(Into::into).unwrap_or(GraphicsMode::Auto),
+                season: season.map(Into::into),
+                daylight_cycle: daylight.map(Into::into),
+                fog_depth,
+                draw_distance,
+                colorblind_override: colorblind.map(Into::into),
+                ..GraphicsConfig::default()
             };
 
             let opts = RenderOptions {
@@ -465,6 +601,7 @@ fn main() -> Result<()> {
                 dump_frame_png,
                 deadline: None,
                 low_priority: false,
+                graphics,
             };
 
             let report = render_e4d_to_mp4(&input, &output, &cache_dir, &opts)?;
@@ -642,6 +779,8 @@ fn main() -> Result<()> {
             setup_only,
             no_autostart,
             no_autoupdate,
+            use_graphics_settings,
+            no_graphics_settings,
             background,
             allow_insecure_upstream,
         } => {
@@ -658,6 +797,8 @@ fn main() -> Result<()> {
                 setup_only,
                 no_autostart,
                 no_autoupdate,
+                use_graphics_settings,
+                no_graphics_settings,
                 background,
                 allow_insecure_upstream,
             })?;
@@ -731,6 +872,8 @@ struct QuickstartArgs {
     setup_only: bool,
     no_autostart: bool,
     no_autoupdate: bool,
+    use_graphics_settings: bool,
+    no_graphics_settings: bool,
     background: bool,
     allow_insecure_upstream: bool,
 }
@@ -882,6 +1025,18 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
             cfg.auto_update = Some(false);
             dirty = true;
         }
+        if args.use_graphics_settings && cfg.graphics.enabled != Some(true) {
+            cfg.graphics.enabled = Some(true);
+            dirty = true;
+        } else if args.no_graphics_settings && cfg.graphics.enabled != Some(false) {
+            cfg.graphics.enabled = Some(false);
+            dirty = true;
+        } else if !args.setup_only && !args.background && cfg.graphics.enabled.is_none() && io::stdin().is_terminal() {
+            let detected = describe_detected_runelite_graphics(&cfg.graphics);
+            let want = prompt_for_graphics_settings(&detected)?;
+            cfg.graphics.enabled = Some(want);
+            dirty = true;
+        }
         if let Some(wh) = supplied_webhook {
             validate_discord_webhook_url(&wh, cfg.allow_insecure_upstream)?;
             if let Some(route) = cfg.routes.first_mut() {
@@ -947,6 +1102,18 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         } else {
             Some(true)
         };
+        let graphics_pref = if args.use_graphics_settings {
+            Some(true)
+        } else if args.no_graphics_settings {
+            Some(false)
+        } else if args.setup_only {
+            None
+        } else if io::stdin().is_terminal() {
+            let detected = describe_detected_runelite_graphics(&GraphicsConfig::default());
+            Some(prompt_for_graphics_settings(&detected)?)
+        } else {
+            Some(false)
+        };
 
         let raw_token = generate_route_token();
         let token_sha256 = hash_token_hex(&raw_token);
@@ -975,6 +1142,10 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
                 Some(false)
             } else {
                 Some(true)
+            },
+            graphics: GraphicsConfig {
+                enabled: graphics_pref,
+                ..GraphicsConfig::default()
             },
             allow_insecure_upstream: args.allow_insecure_upstream,
             routes: vec![RouteConfig {
@@ -1039,6 +1210,14 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
                 "disabled (--no-autoupdate)"
             } else {
                 "auto-update on restart (verified signed releases)"
+            }
+        );
+        println!(
+            "  Graphics:   {}",
+            if cfg.graphics.is_active() {
+                describe_detected_runelite_graphics(&cfg.graphics)
+            } else {
+                "classic OSRS (pass --use-graphics-settings to use RuneLite GPU/117 HD)".to_string()
             }
         );
         println!(
@@ -1209,6 +1388,21 @@ fn prompt_for_autostart() -> Result<bool> {
     }
     let trimmed = line.trim().to_ascii_lowercase();
     Ok(!matches!(trimmed.as_str(), "n" | "no" | "0" | "false"))
+}
+
+fn prompt_for_graphics_settings(detected: &str) -> Result<bool> {
+    println!();
+    println!("  Detected RuneLite graphics: {}", detected);
+    println!("  Note: Applying GPU / 117 HD lighting, sky, and seasonal effects may use more CPU per clip.");
+    print!("Would you like to use your GPU/117 HD settings? [y/N]: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    let n = io::stdin().read_line(&mut line)?;
+    if n == 0 {
+        return Ok(false);
+    }
+    let trimmed = line.trim().to_ascii_lowercase();
+    Ok(matches!(trimmed.as_str(), "y" | "yes" | "1" | "true"))
 }
 
 fn prompt_for_discord_webhook(allow_insecure_upstream: bool) -> Result<String> {
