@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -170,18 +171,50 @@ impl Rect {
 
 type ItemIconCache = Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>;
 
-/// Time-indexed OSRS widget HUD snapshots + cached 3D item icons for fast parallel frame rendering.
+#[derive(Debug, Clone)]
+struct CompKeyframe {
+    t: f64,
+    present: bool,
+    hidden: bool,
+    comp_type: u8,
+    at: [i32; 4],
+    alpha: u8,
+    text: String,
+    sprite: i32,
+    item: Option<(u32, i32, u8)>,
+    comp: Option<WidgetComp>,
+}
+
+impl CompKeyframe {
+    fn same_identity(&self, other: &Self) -> bool {
+        self.comp_type == other.comp_type
+            && self.sprite == other.sprite
+            && self.item == other.item
+            && self.text == other.text
+    }
+}
+
+/// Time-indexed OSRS widget HUD snapshots + per-component motion tracks & cached 3D item icons.
 pub struct HudRenderer {
     snapshots: Vec<(f64, HudState)>,
+    /// Per-component `(group, k, d)` keyframe tracks (only for components with >= 2 events)
+    /// so tick-sampled widgets like Group 122 XP drops animate smoothly at 30+ fps.
+    comp_tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
+    /// Dynamic child indices `d` ever observed under Group 122 container `k` (for entry-glide lookup).
+    xp_dynamic_children: HashMap<u32, Vec<u32>>,
     item_icons: ItemIconCache,
 }
 
 impl HudRenderer {
     pub fn build(rec: &Recording) -> Self {
         let mut snapshots: Vec<(f64, HudState)> = Vec::new();
+        let mut comp_tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>> = HashMap::new();
+        let mut xp_dynamic_children: HashMap<u32, Vec<u32>> = HashMap::new();
         if rec.widget_events.is_empty() {
             return Self {
                 snapshots,
+                comp_tracks,
+                xp_dynamic_children,
                 item_icons: Mutex::new(HashMap::new()),
             };
         }
@@ -193,14 +226,34 @@ impl HudRenderer {
             // Batch all widget updates sharing essentially the same timestamp (<= 2ms) into one snapshot.
             while i < rec.widget_events.len() && (event_time(&rec.widget_events[i]) - t).abs() <= 0.002
             {
-                apply_widget_event(&mut cur, &rec.widget_events[i]);
+                let ev = &rec.widget_events[i];
+                apply_widget_event(&mut cur, ev);
+                record_widget_keyframes(t, &cur, ev, &mut comp_tracks);
                 i += 1;
             }
             snapshots.push((t, cur.clone()));
         }
 
+        // Only retain tracks for components that actually changed across >= 2 timestamps.
+        comp_tracks.retain(|_, v| v.len() >= 2);
+        for &(g, k, d_opt) in comp_tracks.keys() {
+            if g == 122 {
+                if let Some(d) = d_opt {
+                    let list = xp_dynamic_children.entry(k).or_default();
+                    if !list.contains(&d) {
+                        list.push(d);
+                    }
+                }
+            }
+        }
+        for list in xp_dynamic_children.values_mut() {
+            list.sort_unstable();
+        }
+
         Self {
             snapshots,
+            comp_tracks,
+            xp_dynamic_children,
             item_icons: Mutex::new(HashMap::new()),
         }
     }
@@ -208,6 +261,8 @@ impl HudRenderer {
     pub fn empty() -> Self {
         Self {
             snapshots: Vec::new(),
+            comp_tracks: HashMap::new(),
+            xp_dynamic_children: HashMap::new(),
             item_icons: Mutex::new(HashMap::new()),
         }
     }
@@ -352,6 +407,8 @@ impl HudRenderer {
             cam_yaw_2048,
             t,
             state,
+            comp_tracks: &self.comp_tracks,
+            xp_dynamic_children: &self.xp_dynamic_children,
             mounted: &mounted,
             scale,
             item_icons: &self.item_icons,
@@ -416,9 +473,146 @@ struct DrawCtx<'a> {
     cam_yaw_2048: f32,
     t: f64,
     state: &'a HudState,
+    comp_tracks: &'a HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
+    xp_dynamic_children: &'a HashMap<u32, Vec<u32>>,
     mounted: &'a HashMap<(u32, u32), Vec<u32>>,
     scale: f32,
     item_icons: &'a ItemIconCache,
+}
+
+/// Resolve smoothly interpolated floating-point `(at, alpha)` for a visible widget component,
+/// or synthesize a smooth entry-glide `WidgetComp` for Group 122 XP drops on their spawn tick.
+fn resolve_smooth_comp<'a>(
+    tracks: &'a HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
+    group_id: u32,
+    k: u32,
+    d: Option<u32>,
+    cur_comp: Option<&'a WidgetComp>,
+    parent_orig_h: i32,
+    t: f64,
+) -> Option<(Cow<'a, WidgetComp>, [f32; 4], u8)> {
+    let cur_visible = cur_comp.map(|c| !c.hidden).unwrap_or(false);
+    let Some(kfs) = tracks.get(&(group_id, k, d)) else {
+        let c = cur_comp.filter(|c| !c.hidden)?;
+        return Some((
+            Cow::Borrowed(c),
+            [c.at[0] as f32, c.at[1] as f32, c.at[2] as f32, c.at[3] as f32],
+            c.alpha,
+        ));
+    };
+
+    let next_idx = kfs.partition_point(|kf| kf.t <= t);
+    let prev_kf = next_idx.checked_sub(1).and_then(|i| kfs.get(i));
+    let next_kf = kfs.get(next_idx);
+
+    // Case A: Component is currently hidden/absent, check for Group 122 XP drop entry-glide
+    // (parent container is already visible, and this dynamic child enters with steady vertical motion
+    // at `next_kf` within 0.85s).
+    if !cur_visible {
+        if group_id != 122 || d.is_none() {
+            return None;
+        }
+        let next = next_kf?;
+        let dt_to_next = next.t - t;
+        if !next.present || next.hidden || dt_to_next <= 0.0 || dt_to_next > 0.85 {
+            return None;
+        }
+        let next_next = kfs.get(next_idx + 1)?;
+        let step_dt = next_next.t - next.t;
+        if !next_next.present
+            || next_next.hidden
+            || !(0.05..=1.25).contains(&step_dt)
+            || !next.same_identity(next_next)
+        {
+            return None;
+        }
+        let dy = (next_next.at[1] - next.at[1]) as f32;
+        if dy.abs() < 8.0 || dy.abs() > 240.0 {
+            return None;
+        }
+        let vy = (dy / step_dt as f32).clamp(-240.0, 240.0);
+        let y_now = next.at[1] as f32 + vy * (t - next.t) as f32;
+        let h_now = next.at[3] as f32;
+        if y_now + h_now <= 0.0 || y_now >= parent_orig_h.max(1) as f32 {
+            return None;
+        }
+        let comp = next.comp.as_ref()?;
+        return Some((
+            Cow::Borrowed(comp),
+            [next.at[0] as f32, y_now, next.at[2] as f32, h_now],
+            next.alpha,
+        ));
+    }
+
+    let c = cur_comp.unwrap();
+    let mut at_f = [c.at[0] as f32, c.at[1] as f32, c.at[2] as f32, c.at[3] as f32];
+    let mut alpha = c.alpha;
+
+    let Some(prev) = prev_kf else {
+        return Some((Cow::Borrowed(c), at_f, alpha));
+    };
+
+    // Case B: Visible in both `prev` and `next` within 1.25s with identical content -> smooth linear interpolation.
+    if let Some(next) = next_kf {
+        let dt = next.t - prev.t;
+        if next.present
+            && !next.hidden
+            && dt > 0.001
+            && dt <= 1.25
+            && prev.same_identity(next)
+        {
+            let frac = ((t - prev.t) / dt).clamp(0.0, 1.0) as f32;
+            let dx = (next.at[0] - prev.at[0]) as f32;
+            let dy = (next.at[1] - prev.at[1]) as f32;
+            if dx.abs() <= 240.0 && dy.abs() <= 240.0 {
+                at_f[0] = prev.at[0] as f32 + dx * frac;
+                at_f[1] = prev.at[1] as f32 + dy * frac;
+            }
+            // Smooth XP progress bar fill width in Group 122.
+            if group_id == 122
+                && c.comp_type == 3
+                && c.filled
+                && prev.at[0] == next.at[0]
+                && prev.at[1] == next.at[1]
+                && prev.at[3] == next.at[3]
+            {
+                at_f[2] = prev.at[2] as f32 + (next.at[2] - prev.at[2]) as f32 * frac;
+            }
+            alpha = (prev.alpha as f32 + (next.alpha as f32 - prev.alpha as f32) * frac)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            return Some((Cow::Borrowed(c), at_f, alpha));
+        }
+    }
+
+    // Case C: Final visible tick before disappearing (or clip end) for a moving component -> continue smooth glide.
+    let disappearing = match next_kf {
+        Some(next) => (!next.present || next.hidden) && (next.t - prev.t) <= 1.25,
+        None => group_id == 122 && d.is_some() && (t - prev.t) <= 1.0,
+    };
+    if disappearing {
+        if let Some(pp) = next_idx.checked_sub(2).and_then(|i| kfs.get(i)) {
+            let prev_dt = prev.t - pp.t;
+            if pp.present
+                && !pp.hidden
+                && (0.05..=1.25).contains(&prev_dt)
+                && pp.same_identity(prev)
+            {
+                let dx = (prev.at[0] - pp.at[0]) as f32;
+                let dy = (prev.at[1] - pp.at[1]) as f32;
+                let moved = dx.abs() + dy.abs();
+                if (4.0..=240.0).contains(&moved) {
+                    let vx = (dx / prev_dt as f32).clamp(-240.0, 240.0);
+                    let vy = (dy / prev_dt as f32).clamp(-240.0, 240.0);
+                    let dt_el = (t - prev.t).clamp(0.0, 1.0) as f32;
+                    at_f[0] = prev.at[0] as f32 + vx * dt_el;
+                    at_f[1] = prev.at[1] as f32 + vy * dt_el;
+                }
+            }
+        }
+    }
+
+    Some((Cow::Borrowed(c), at_f, alpha))
 }
 
 fn draw_group(
@@ -477,77 +671,77 @@ fn draw_group(
 
 /// Map a widget's original `(x, y, w, h)` inside `orig_parent` onto `dst_parent`,
 /// anchoring right/bottom panels cleanly to the edges of `960x540` (like Resizable OSRS).
-fn anchor_rect(
-    at: [i32; 4],
+fn anchor_rect_f(
+    at: [f32; 4],
     dst_parent: Rect,
     orig_parent: (i32, i32),
     scroll: [i32; 2],
     scale: f32,
 ) -> Rect {
     let [ox, oy, ow, oh] = at;
-    let x = ox - scroll[0];
-    let y = oy - scroll[1];
-    let (opw, oph) = (orig_parent.0.max(1), orig_parent.1.max(1));
+    let x = ox - scroll[0] as f32;
+    let y = oy - scroll[1] as f32;
+    let (opw, oph) = (orig_parent.0.max(1) as f32, orig_parent.1.max(1) as f32);
 
-    let scaled_pw = (opw as f32 * scale).round() as i32;
-    let scaled_ph = (oph as f32 * scale).round() as i32;
+    let scaled_pw = (opw * scale).round() as i32;
+    let scaled_ph = (oph * scale).round() as i32;
     let resized_x = (dst_parent.w - scaled_pw).abs() > 4;
     let resized_y = (dst_parent.h - scaled_ph).abs() > 4;
 
     let (rx, rw) = if !resized_x {
         (
-            dst_parent.x + (x as f32 * scale).round() as i32,
-            (ow as f32 * scale).round() as i32,
+            dst_parent.x + (x * scale).round() as i32,
+            (ow * scale).round() as i32,
         )
-    } else if ow >= opw - 12 && ox <= 8 {
+    } else if ow >= opw - 12.0 && ox <= 8.0 {
         // Full-width container expands to fill target parent width
         (dst_parent.x, dst_parent.w)
-    } else if ox <= 8 && ow > (opw * 3) / 5 && ow < opw - 12 {
+    } else if ox <= 8.0 && ow > opw * 0.6 && ow < opw - 12.0 {
         // Main playfield container minus right sidebar (e.g. 575 inside 790)
-        let right_margin = ((opw - (ox + ow)) as f32 * scale).round() as i32;
+        let right_margin = ((opw - (ox + ow)) * scale).round() as i32;
         (
-            dst_parent.x + (x as f32 * scale).round() as i32,
-            (dst_parent.w - right_margin - (x as f32 * scale).round() as i32).max(1),
+            dst_parent.x + (x * scale).round() as i32,
+            (dst_parent.w - right_margin - (x * scale).round() as i32).max(1),
         )
-    } else if ox + ow >= opw - 16 && ox > opw / 3 {
+    } else if ox + ow >= opw - 16.0 && ox > opw / 3.0 {
         // Right-edge anchored widget (minimap, orbs, side panel, tabs, XP tracker)
-        let dist_from_right = ((opw - ox) as f32 * scale).round() as i32;
+        let dist_from_right = ((opw - ox) * scale).round() as i32;
         (
             dst_parent.x + dst_parent.w - dist_from_right,
-            (ow as f32 * scale).round() as i32,
+            (ow * scale).round() as i32,
         )
     } else {
         // Left-edge anchored widget (chatbox, left overlays)
         (
-            dst_parent.x + (x as f32 * scale).round() as i32,
-            (ow as f32 * scale).round() as i32,
+            dst_parent.x + (x * scale).round() as i32,
+            (ow * scale).round() as i32,
         )
     };
 
     let (ry, rh) = if !resized_y {
         (
-            dst_parent.y + (y as f32 * scale).round() as i32,
-            (oh as f32 * scale).round() as i32,
+            dst_parent.y + (y * scale).round() as i32,
+            (oh * scale).round() as i32,
         )
-    } else if oh >= oph - 12 && oy <= 8 {
+    } else if oh >= oph - 12.0 && oy <= 8.0 {
         (dst_parent.y, dst_parent.h)
-    } else if oy <= 8 && oh > (oph * 3) / 5 && oh < oph - 12 {
-        let bottom_margin = ((oph - (oy + oh)) as f32 * scale).round() as i32;
+    } else if oy <= 8.0 && oh > oph * 0.6 && oh < oph - 12.0 {
+        let bottom_margin = ((oph - (oy + oh)) * scale).round() as i32;
         (
-            dst_parent.y + (y as f32 * scale).round() as i32,
-            (dst_parent.h - bottom_margin - (y as f32 * scale).round() as i32).max(1),
+            dst_parent.y + (y * scale).round() as i32,
+            (dst_parent.h - bottom_margin - (y * scale).round() as i32).max(1),
         )
-    } else if oy + oh >= oph - 16 && oy > oph / 3 {
+    } else if oy + oh >= oph - 16.0 && oy > oph / 3.0 {
         // Bottom-edge anchored widget (chatbox, side panel, stone tabs)
-        let dist_from_bottom = ((oph - oy) as f32 * scale).round() as i32;
+        let dist_from_bottom = ((oph - oy) * scale).round() as i32;
         (
             dst_parent.y + dst_parent.h - dist_from_bottom,
-            (oh as f32 * scale).round() as i32,
+            (oh * scale).round() as i32,
         )
     } else {
         (
-            dst_parent.y + (y as f32 * scale).round() as i32,
-            (oh as f32 * scale).round() as i32,
+            dst_parent.y + (y * scale).round() as i32,
+            (oh * scale).round() as i32,
         )
     };
 
@@ -571,13 +765,49 @@ fn draw_comp(
     clip: Rect,
     depth: u8,
 ) {
-    let comp = &group.comps[idx];
-    if comp.hidden {
+    let raw_comp = &group.comps[idx];
+    let Some((comp, at_f, eff_alpha)) = resolve_smooth_comp(
+        ctx.comp_tracks,
+        group.group,
+        raw_comp.k,
+        raw_comp.d,
+        Some(raw_comp),
+        parent_orig_size.1,
+        ctx.t,
+    ) else {
         return;
-    }
+    };
+    draw_resolved_comp(
+        ctx,
+        group,
+        &comp,
+        at_f,
+        eff_alpha,
+        children_of,
+        parent_rect,
+        parent_orig_size,
+        parent_scroll,
+        clip,
+        depth,
+    );
+}
 
-    let rect = anchor_rect(comp.at, parent_rect, parent_orig_size, parent_scroll, ctx.scale);
-    let opacity = 255u8.saturating_sub(comp.alpha);
+#[allow(clippy::too_many_arguments)]
+fn draw_resolved_comp(
+    ctx: &mut DrawCtx<'_>,
+    group: &WidgetGroupState,
+    comp: &WidgetComp,
+    at_f: [f32; 4],
+    eff_alpha: u8,
+    children_of: &HashMap<u32, Vec<usize>>,
+    parent_rect: Rect,
+    parent_orig_size: (i32, i32),
+    parent_scroll: [i32; 2],
+    clip: Rect,
+    depth: u8,
+) {
+    let rect = anchor_rect_f(at_f, parent_rect, parent_orig_size, parent_scroll, ctx.scale);
+    let opacity = 255u8.saturating_sub(eff_alpha);
 
     match comp.comp_type {
         0 => {
@@ -592,8 +822,14 @@ fn draw_comp(
 
             // Draw static/dynamic children of this layer
             if comp.d.is_none() {
+                let mut drawn_dynamic: Vec<u32> = Vec::new();
                 if let Some(kids) = children_of.get(&comp.k) {
                     for &kid_idx in kids {
+                        if group.group == 122 {
+                            if let Some(d) = group.comps[kid_idx].d {
+                                drawn_dynamic.push(d);
+                            }
+                        }
                         draw_comp(
                             ctx,
                             group,
@@ -605,6 +841,40 @@ fn draw_comp(
                             child_clip,
                             depth + 1,
                         );
+                    }
+                }
+                // Synthesize smooth entry-glide for any Group 122 XP drop dynamic child not yet present
+                // in `group.comps` on its spawn tick.
+                if group.group == 122 {
+                    if let Some(all_ds) = ctx.xp_dynamic_children.get(&comp.k) {
+                        for &d in all_ds {
+                            if drawn_dynamic.contains(&d) {
+                                continue;
+                            }
+                            if let Some((synth, sat_f, salpha)) = resolve_smooth_comp(
+                                ctx.comp_tracks,
+                                122,
+                                comp.k,
+                                Some(d),
+                                None,
+                                orig_sz.1,
+                                ctx.t,
+                            ) {
+                                draw_resolved_comp(
+                                    ctx,
+                                    group,
+                                    &synth,
+                                    sat_f,
+                                    salpha,
+                                    children_of,
+                                    rect,
+                                    orig_sz,
+                                    comp.scroll,
+                                    child_clip,
+                                    depth + 1,
+                                );
+                            }
+                        }
                     }
                 }
                 // Draw any mounted child interface groups attached to `(group.group, comp.k)`
@@ -1531,6 +1801,121 @@ fn event_time(ev: &WidgetEvent) -> f64 {
     }
 }
 
+fn push_comp_keyframe(
+    tracks: &mut HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
+    key: (u32, u32, Option<u32>),
+    kf: CompKeyframe,
+) {
+    let list = tracks.entry(key).or_default();
+    if let Some(last) = list.last_mut() {
+        if (last.t - kf.t).abs() <= 0.002 {
+            *last = kf;
+            return;
+        }
+    }
+    list.push(kf);
+}
+
+fn record_widget_keyframes(
+    t: f64,
+    state: &HudState,
+    ev: &WidgetEvent,
+    tracks: &mut HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
+) {
+    let WidgetEvent::GroupUpdate {
+        group,
+        whole,
+        withheld,
+        comps,
+        ..
+    } = ev
+    else {
+        return;
+    };
+
+    if *withheld || *whole {
+        let keys_to_close: Vec<(u32, u32, Option<u32>)> = tracks
+            .keys()
+            .copied()
+            .filter(|&(g, _, _)| g == *group)
+            .collect();
+        for key in keys_to_close {
+            let still_present = !*withheld
+                && state
+                    .groups
+                    .get(group)
+                    .map(|gs| gs.index.contains_key(&(key.1, key.2)))
+                    .unwrap_or(false);
+            if !still_present {
+                push_comp_keyframe(
+                    tracks,
+                    key,
+                    CompKeyframe {
+                        t,
+                        present: false,
+                        hidden: true,
+                        comp_type: 0,
+                        at: [0; 4],
+                        alpha: 255,
+                        text: String::new(),
+                        sprite: -1,
+                        item: None,
+                        comp: None,
+                    },
+                );
+            }
+        }
+        if *withheld {
+            return;
+        }
+    }
+
+    let Some(gs) = state.groups.get(group) else {
+        return;
+    };
+    for p in comps {
+        let key = (*group, p.k, p.d);
+        if p.gone {
+            push_comp_keyframe(
+                tracks,
+                key,
+                CompKeyframe {
+                    t,
+                    present: false,
+                    hidden: true,
+                    comp_type: 0,
+                    at: [0; 4],
+                    alpha: 255,
+                    text: String::new(),
+                    sprite: -1,
+                    item: None,
+                    comp: None,
+                },
+            );
+            continue;
+        }
+        if let Some(&idx) = gs.index.get(&(p.k, p.d)) {
+            let c = &gs.comps[idx];
+            push_comp_keyframe(
+                tracks,
+                key,
+                CompKeyframe {
+                    t,
+                    present: true,
+                    hidden: c.hidden,
+                    comp_type: c.comp_type,
+                    at: c.at,
+                    alpha: c.alpha,
+                    text: c.text.clone(),
+                    sprite: c.sprite,
+                    item: c.item,
+                    comp: (*group == 122 && p.d.is_some()).then(|| c.clone()),
+                },
+            );
+        }
+    }
+}
+
 fn apply_widget_event(state: &mut HudState, ev: &WidgetEvent) {
     match ev {
         WidgetEvent::Canvas {
@@ -1776,5 +2161,116 @@ fn render_chatbox_overlay(
             let trimmed: String = line.text.chars().take(((box_w - 12) / 6) as usize).collect();
             fb.draw_text_5x7(x0 + 6, ly + 2, &trimmed, 1, col);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_xp_kf(t: f64, present: bool, hidden: bool, y: i32, text: &str) -> CompKeyframe {
+        let comp = present.then(|| WidgetComp {
+            k: 18,
+            d: Some(0),
+            comp_type: 4,
+            hidden,
+            at: [0, y, 50, 25],
+            text: text.to_string(),
+            ..Default::default()
+        });
+        CompKeyframe {
+            t,
+            present,
+            hidden,
+            comp_type: 4,
+            at: [0, y, 50, 25],
+            alpha: 0,
+            text: text.to_string(),
+            sprite: -1,
+            item: None,
+            comp,
+        }
+    }
+
+    #[test]
+    fn resolve_smooth_comp_interpolates_xp_drop_entry_flight_and_exit() {
+        let mut tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>> = HashMap::new();
+        tracks.insert(
+            (122, 18, Some(0)),
+            vec![
+                mk_xp_kf(0.0, true, true, 0, ""),
+                mk_xp_kf(2.4, true, false, 105, "360"),
+                mk_xp_kf(3.0, true, false, 45, "360"), // vy = -100 px/s
+                mk_xp_kf(3.6, true, false, -15, "360"),
+                mk_xp_kf(4.2, true, true, -15, "360"),
+            ],
+        );
+
+        // 1. Entry glide at t = 2.0s (0.4s before t=2.4s): y = 105 + (-100)*(-0.4) = 145
+        let hidden_cur = WidgetComp {
+            k: 18,
+            d: Some(0),
+            comp_type: 4,
+            hidden: true,
+            at: [0, 0, 50, 25],
+            ..Default::default()
+        };
+        let (c_entry, at_entry, _) =
+            resolve_smooth_comp(&tracks, 122, 18, Some(0), Some(&hidden_cur), 182, 2.0)
+                .expect("XP drop should glide in on spawn tick");
+        assert_eq!(c_entry.text, "360");
+        assert!((at_entry[1] - 145.0).abs() < 0.1, "got y={}", at_entry[1]);
+
+        // 2. Mid-flight linear interpolation at t = 2.7s (halfway between 105 and 45 -> 75)
+        let vis_cur = WidgetComp {
+            k: 18,
+            d: Some(0),
+            comp_type: 4,
+            hidden: false,
+            at: [0, 105, 50, 25],
+            text: "360".into(),
+            ..Default::default()
+        };
+        let (_, at_mid, _) =
+            resolve_smooth_comp(&tracks, 122, 18, Some(0), Some(&vis_cur), 182, 2.7)
+                .expect("XP drop should interpolate between ticks");
+        assert!((at_mid[1] - 75.0).abs() < 0.1, "got y={}", at_mid[1]);
+
+        // 3. Exit glide at t = 3.7s (0.1s after last visible tick at y=-15, vy=-100 -> -25)
+        let last_cur = WidgetComp {
+            k: 18,
+            d: Some(0),
+            comp_type: 4,
+            hidden: false,
+            at: [0, -15, 50, 25],
+            text: "360".into(),
+            ..Default::default()
+        };
+        let (_, at_exit, _) =
+            resolve_smooth_comp(&tracks, 122, 18, Some(0), Some(&last_cur), 182, 3.7)
+                .expect("XP drop should keep gliding on exit tick");
+        assert!((at_exit[1] - (-25.0)).abs() < 0.1, "got y={}", at_exit[1]);
+    }
+
+    #[test]
+    fn resolve_smooth_comp_never_interpolates_stationary_tooltip() {
+        let mut tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>> = HashMap::new();
+        tracks.insert(
+            (122, 25, Some(2)),
+            vec![
+                mk_xp_kf(4.8, true, false, 1, "Sailing"),
+                mk_xp_kf(5.4, true, false, 1, "Sailing"),
+                mk_xp_kf(6.0, false, true, 1, "Sailing"),
+            ],
+        );
+        let hidden_cur = WidgetComp {
+            k: 25,
+            d: Some(2),
+            comp_type: 4,
+            hidden: true,
+            ..Default::default()
+        };
+        // Stationary tooltip must NOT synthesize an entry glide before t=4.8s.
+        assert!(resolve_smooth_comp(&tracks, 122, 25, Some(2), Some(&hidden_cur), 182, 4.5).is_none());
     }
 }

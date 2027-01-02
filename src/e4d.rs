@@ -592,8 +592,10 @@ impl ActorTrack {
 #[derive(Debug, Clone)]
 pub struct ActorSample {
     pub t: f64,
-    /// Timestamp when the current `(animation, frame)` sample was captured.
+    /// Timestamp when the current `(animation, frame)` started (preserved across continuous samples).
     pub anim_t: f64,
+    /// Timestamp when the current `pose_animation` started (preserved across continuous samples).
+    pub pose_t: f64,
     pub x: f64,
     pub y: f64,
     pub plane: i32,
@@ -1421,9 +1423,11 @@ impl Recording {
                     actor.npc_id = npc_id;
                 }
                 record_actor_graphic(actor, t, graphic_id, graphic_height);
+                let (anim_t, pose_t) = carry_animation_starts(actor.poses.last(), t, plane, anim, frame, pose);
                 actor.poses.push(ActorSample {
                     t,
-                    anim_t: t,
+                    anim_t,
+                    pose_t,
                     x: x + 0.5,
                     y: y + 0.5,
                     plane,
@@ -1474,9 +1478,11 @@ impl Recording {
                             actor.npc_id = npc_id;
                         }
                         record_actor_graphic(actor, t, graphic_id, graphic_height);
+                        let (anim_t, pose_t) = carry_animation_starts(actor.poses.last(), t, plane, anim, frame, pose);
                         actor.poses.push(ActorSample {
                             t,
-                            anim_t: t,
+                            anim_t,
+                            pose_t,
                             x,
                             y,
                             plane,
@@ -1870,7 +1876,7 @@ pub fn sample_actor_track(actor: &ActorTrack, t: f64) -> Option<ActorSample> {
         let a = &list[idx - 1];
         let b = &list[idx];
         let dt = b.t - a.t;
-        if dt <= 1e-6 || dt > 1.5 || a.plane != b.plane || (b.x - a.x).hypot(b.y - a.y) > 4.0 {
+        if dt <= 1e-6 || dt > 1.5 || a.plane != b.plane || (b.x - a.x).hypot(b.y - a.y) > 8.0 {
             a.clone()
         } else {
             let alpha = ((t - a.t) / dt).clamp(0.0, 1.0);
@@ -1879,6 +1885,7 @@ pub fn sample_actor_track(actor: &ActorTrack, t: f64) -> Option<ActorSample> {
             ActorSample {
                 t,
                 anim_t: a.anim_t,
+                pose_t: a.pose_t,
                 x: a.x + (b.x - a.x) * alpha,
                 y: a.y + (b.y - a.y) * alpha,
                 plane: a.plane,
@@ -1895,13 +1902,57 @@ pub fn sample_actor_track(actor: &ActorTrack, t: f64) -> Option<ActorSample> {
         let pidx = actor.poses.partition_point(|p| p.t <= t);
         if pidx > 0 {
             let p = &actor.poses[pidx - 1];
-            if p.t > out.anim_t && p.animation == out.animation && p.frame >= 0 {
+            let last_motion_t = actor.motion.last().map(|m| m.t).unwrap_or(-1.0);
+            if !actor.motion.is_empty() && p.t > last_motion_t + 0.05 {
+                // Actor stopped emitting motion packets while standing still; keep action/pose
+                // animations in sync with tick-level `osrs.poses` / `player.position` updates.
+                if p.animation != out.animation {
+                    out.animation = p.animation;
+                    out.frame = p.frame;
+                    out.anim_t = p.anim_t;
+                } else if p.t > out.anim_t && p.frame >= 0 && p.frame != out.frame {
+                    out.frame = p.frame;
+                    out.anim_t = p.anim_t;
+                }
+                if p.pose_animation != out.pose_animation {
+                    out.pose_animation = p.pose_animation;
+                    out.pose_t = p.pose_t;
+                }
+            } else if p.t > out.anim_t && p.animation == out.animation && p.frame >= 0 && p.frame != out.frame {
                 out.frame = p.frame;
-                out.anim_t = p.t;
+                out.anim_t = p.anim_t;
             }
         }
     }
     Some(out)
+}
+
+#[inline]
+fn carry_animation_starts(
+    prev: Option<&ActorSample>,
+    t: f64,
+    plane: i32,
+    anim: i32,
+    frame: i32,
+    pose: i32,
+) -> (f64, f64) {
+    if let Some(p) = prev {
+        let dt = t - p.t;
+        if (0.0..=1.25).contains(&dt) && p.plane == plane {
+            let anim_t = if p.animation == anim && p.frame == frame {
+                p.anim_t
+            } else {
+                t
+            };
+            let pose_t = if p.pose_animation == pose {
+                p.pose_t
+            } else {
+                t
+            };
+            return (anim_t, pose_t);
+        }
+    }
+    (t, t)
 }
 
 fn push_decoded_motion_samples(t: f64, samples: Vec<DecodedMotionSample>, scene: &mut SceneData) {
@@ -1931,12 +1982,15 @@ fn push_single_motion_sample(
             npc_id: -1,
             ..Default::default()
         });
+    let plane = plane.clamp(0, 3);
+    let (anim_t, pose_t) = carry_animation_starts(actor.motion.last(), t, plane, anim, frame, pose);
     actor.motion.push(ActorSample {
         t,
-        anim_t: t,
+        anim_t,
+        pose_t,
         x,
         y,
-        plane: plane.clamp(0, 3),
+        plane,
         orientation: ori & 2047,
         animation: anim,
         frame,
@@ -2794,4 +2848,46 @@ fn parse_skybox_mesh(payload: &Value) -> Option<SkyboxMesh> {
         face_hsl,
         face_alphas,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_motion_samples_preserve_anim_t_and_pose_t_and_sync_post_motion_poses() {
+        let mut scene = SceneData::default();
+        // 50Hz turning samples holding the same action anim=8951, frame=0, pose=823
+        push_single_motion_sample(&mut scene, "player", 1.80, 10.5, 10.5, 0, 32, 8951, 0, 823);
+        push_single_motion_sample(&mut scene, "player", 1.82, 10.5, 10.5, 0, 64, 8951, 0, 823);
+        push_single_motion_sample(&mut scene, "player", 1.84, 10.5, 10.5, 0, 96, 8951, 0, 823);
+        // Frame advances to 1 while pose remains 823
+        push_single_motion_sample(&mut scene, "player", 2.06, 10.5, 10.5, 0, 512, 8951, 1, 823);
+
+        let actor = scene.actors.get_mut("player").unwrap();
+        assert!((actor.motion[2].anim_t - 1.80).abs() < 1e-6);
+        assert!((actor.motion[2].pose_t - 1.80).abs() < 1e-6);
+        assert!((actor.motion[3].anim_t - 2.06).abs() < 1e-6);
+        assert!((actor.motion[3].pose_t - 1.80).abs() < 1e-6);
+
+        // After motion stops at 2.06s, tick-level pose reports anim ended (-1) and idle pose 808
+        actor.poses.push(ActorSample {
+            t: 3.00,
+            anim_t: 3.00,
+            pose_t: 3.00,
+            x: 10.5,
+            y: 10.5,
+            plane: 0,
+            orientation: 512,
+            animation: -1,
+            frame: -1,
+            pose_animation: 808,
+            npc_id: -1,
+        });
+
+        let s = sample_actor_track(actor, 3.20).expect("sampled player");
+        assert_eq!(s.animation, -1, "post-motion pose should clear finished animation");
+        assert_eq!(s.pose_animation, 808);
+        assert!((s.pose_t - 3.00).abs() < 1e-6);
+    }
 }

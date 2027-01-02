@@ -361,6 +361,7 @@ fn parity_events_binary_v1_scenes_boats_gone_graphics_drops_variants_voice_hud()
     let dummy = e4d_render::e4d::ActorSample {
         t: 0.5,
         anim_t: 0.5,
+        pose_t: 0.5,
         x: 0.0,
         y: 0.0,
         plane: 0,

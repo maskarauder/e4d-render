@@ -1192,6 +1192,7 @@ impl<'a> SceneRenderer<'a> {
                     c.aid,
                     t,
                     c.sample.anim_t,
+                    c.sample.pose_t,
                     c.sample.animation,
                     c.sample.pose_animation,
                     c.sample.frame,
@@ -1201,6 +1202,7 @@ impl<'a> SceneRenderer<'a> {
                     c.eff_npc_id as u32,
                     t,
                     c.sample.anim_t,
+                    c.sample.pose_t,
                     c.sample.animation,
                     c.sample.pose_animation,
                     c.sample.frame,
@@ -1848,11 +1850,13 @@ impl<'a> SceneRenderer<'a> {
         Some(lit)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_npc_lit(
         &self,
         npc_id: u32,
         t: f64,
         anim_t: f64,
+        pose_t: f64,
         anim_id: i32,
         pose_anim_id: i32,
         recorded_frame: i32,
@@ -1912,7 +1916,7 @@ impl<'a> SceneRenderer<'a> {
             &mut md,
             chosen_anim,
             t,
-            anim_t,
+            if anim_id >= 0 { anim_t } else { pose_t },
             recorded_frame,
             anim_id >= 0,
         );
@@ -1922,11 +1926,13 @@ impl<'a> SceneRenderer<'a> {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_player_lit(
         &self,
         actor_id: &str,
         t: f64,
         anim_t: f64,
+        pose_t: f64,
         anim_id: i32,
         pose_anim_id: i32,
         recorded_frame: i32,
@@ -1937,6 +1943,7 @@ impl<'a> SceneRenderer<'a> {
                 app.transformed_npc_id as u32,
                 t,
                 anim_t,
+                pose_t,
                 anim_id,
                 pose_anim_id,
                 recorded_frame,
@@ -1980,7 +1987,7 @@ impl<'a> SceneRenderer<'a> {
             &mut md,
             chosen_anim,
             t,
-            anim_t,
+            if anim_id >= 0 { anim_t } else { pose_t },
             recorded_frame,
             anim_id >= 0,
         );
@@ -2252,7 +2259,7 @@ impl<'a> SceneRenderer<'a> {
                     end
                 }
             } else {
-                start + (((t.max(0.0) * 50.0) as u64) % span) as i32
+                start + ((((t - anim_t).max(0.0) * 50.0) as u64) % span) as i32
             };
             if let Some(maya) = self.assets.maya_anim(seq.anim_maya_id as u32) {
                 md.apply_maya_frame(&maya, frame);
@@ -2292,7 +2299,7 @@ impl<'a> SceneRenderer<'a> {
                 .map(|&l| l.max(1) as u64)
                 .sum::<u64>()
                 .max(1);
-            let cycle = ((t * 50.0) as u64) % total_cycles;
+            let cycle = (((t - anim_t).max(0.0) * 50.0) as u64) % total_cycles;
             let mut acc = 0u64;
             let mut chosen = 0usize;
             for (i, &l) in seq.frame_lengths.iter().enumerate() {
@@ -3138,6 +3145,7 @@ mod tests {
                 sample: ActorSample {
                     t: 0.0,
                     anim_t: 0.0,
+                    pose_t: 0.0,
                     x: tile.0 as f64 + 0.5,
                     y: tile.1 as f64 + 0.5,
                     plane: tile.2,
