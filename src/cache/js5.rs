@@ -303,12 +303,23 @@ pub fn decompress_js5_container(raw: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// Jagex JS5 DJB2 archive name hash (used for named archives like legacy `m{rx}_{ry}` maps).
+pub fn js5_name_hash(name: &str) -> i32 {
+    let mut h: i32 = 0;
+    for b in name.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as i8 as i32);
+    }
+    h
+}
+
 /// Parsed JS5 Index 255 reference table for a single cache index.
 #[derive(Debug, Clone)]
 pub struct ReferenceTable {
     pub protocol: u8,
     pub revision: i32,
     pub groups: HashMap<u32, GroupMeta>,
+    /// Optional DJB2 name-hash -> group_id mapping when `flags & 1` (named archive table).
+    pub names: HashMap<i32, u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -353,11 +364,12 @@ impl ReferenceTable {
             group_ids.push(last);
         }
 
+        let mut names = HashMap::new();
         if named {
-            let skip_bytes = group_count
-                .checked_mul(4)
-                .ok_or_else(|| anyhow!("JS5 named hashes length overflow"))?;
-            r.skip(skip_bytes)?;
+            names.reserve(group_count);
+            for &gid in &group_ids {
+                names.insert(r.read_i32()?, gid);
+            }
         }
         // CRCs
         let crc_bytes = group_count
@@ -412,6 +424,7 @@ impl ReferenceTable {
             protocol,
             revision,
             groups,
+            names,
         })
     }
 }

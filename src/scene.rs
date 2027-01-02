@@ -10,7 +10,7 @@ use crate::e4d::{
 use crate::graphics::{
     apply_seasonal_foliage_to_model, apply_seasonal_tile_hsl, is_foliage_object_name,
     resolve_scene_graphics, tint_seasonal_foliage_texture, ActiveRenderer, ResolvedGraphicsProfile,
-    ResolvedSceneGraphics, SceneLighting, SeasonalTheme,
+    ResolvedRoofSettings, ResolvedSceneGraphics, SceneLighting, SeasonalTheme,
 };
 use crate::hud::HudRenderer;
 use crate::raster::{Camera, FrameBuffer, OverlayBadge, WorldTri};
@@ -120,6 +120,8 @@ pub struct SceneRenderer<'a> {
     anim_scenery_cache: AnimSceneryMeshCache,
     /// Active scenery objects per scene grouped for fast per-frame iteration
     scenery_by_scene: Vec<Vec<Vec<SceneryEvent>>>,
+    /// Per-scene tiles occupied by roof scenery (`obj_type` `12..=21` on `plane >= 1`) for selective roof fallback
+    roof_obj_tiles_by_scene: Vec<HashSet<(i32, i32, i32)>>,
     /// Base un-animated NPC models by `npc_id`
     npc_base_cache: NpcBaseCache,
     /// Base un-animated player models by appearance key
@@ -128,6 +130,7 @@ pub struct SceneRenderer<'a> {
     spotanim_cache: SpotAnimMeshCache,
     /// Lit ground item models by `item_id`
     ground_item_cache: Mutex<HashMap<u32, Option<Arc<LitModel>>>>,
+    pub roofs: ResolvedRoofSettings,
     pub sky_rgb: [u8; 3],
     pub fog_start: f32,
     pub fog_end: f32,
@@ -153,8 +156,10 @@ impl<'a> SceneRenderer<'a> {
         graphics: ResolvedGraphicsProfile,
     ) -> Self {
         let palette = build_hsl_palette(0.75);
+        let roofs = graphics.roofs;
         let mut terrain_by_scene = Vec::with_capacity(rec.scenes.len());
         let mut scenery_by_scene = Vec::with_capacity(rec.scenes.len());
+        let mut roof_obj_tiles_by_scene = Vec::with_capacity(rec.scenes.len());
         let mut scene_graphics = Vec::with_capacity(rec.scenes.len());
         let mut seasonal_textures = Vec::with_capacity(rec.scenes.len());
         for scene in &rec.scenes {
@@ -175,10 +180,17 @@ impl<'a> SceneRenderer<'a> {
             );
             terrain_by_scene.push(build_terrain_mesh(&scene.terrain, &palette, assets, &sgfx));
             let mut tracks: Vec<Vec<SceneryEvent>> = scene.objects.values().cloned().collect();
+            let mut roof_tiles: HashSet<(i32, i32, i32)> = HashSet::new();
             for track in &mut tracks {
                 track.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+                for ev in track.iter() {
+                    if ev.present && ev.plane > 0 && (12..=21).contains(&ev.obj_type) {
+                        roof_tiles.insert((ev.x, ev.y, ev.plane));
+                    }
+                }
             }
             scenery_by_scene.push(tracks);
+            roof_obj_tiles_by_scene.push(roof_tiles);
 
             // Pre-tint seasonal foliage textures once per scene (zero per-frame overhead).
             let mut stex = HashMap::new();
@@ -222,10 +234,12 @@ impl<'a> SceneRenderer<'a> {
             scenery_cache: Mutex::new(HashMap::new()),
             anim_scenery_cache: Mutex::new(HashMap::new()),
             scenery_by_scene,
+            roof_obj_tiles_by_scene,
             npc_base_cache: Mutex::new(HashMap::new()),
             player_base_cache: Mutex::new(HashMap::new()),
             spotanim_cache: Mutex::new(HashMap::new()),
             ground_item_cache: Mutex::new(HashMap::new()),
+            roofs,
             sky_rgb,
             fog_start: default_fog_start,
             fog_end: default_fog_end,
@@ -258,6 +272,7 @@ impl<'a> SceneRenderer<'a> {
         let mut ground_item_ids: HashSet<u32> = HashSet::new();
         let mut hit_types: HashSet<u32> = HashSet::new();
         let mut tex_ids: HashSet<u32> = HashSet::new();
+        let mut map_regions: HashSet<u32> = HashSet::new();
         let mut has_head_icons = false;
 
         let collect_terrain_textures = |terrain: &TerrainData, out: &mut HashSet<u32>| {
@@ -347,6 +362,14 @@ impl<'a> SceneRenderer<'a> {
                 }
             }
             collect_terrain_textures(&scene.terrain, &mut tex_ids);
+            if !scene.instance {
+                for &(wx, wy, _) in scene.terrain.tiles.keys() {
+                    if wx >= 0 && wy >= 0 {
+                        let rid = (((wx >> 6) as u32) << 8) | ((wy >> 6) as u32);
+                        map_regions.insert(rid);
+                    }
+                }
+            }
         }
 
         for id in obj_ids {
@@ -513,6 +536,12 @@ impl<'a> SceneRenderer<'a> {
         for fnt in font_groups {
             batch.push((13, fnt));
         }
+        if !map_regions.is_empty() {
+            batch.push((255, 5));
+            for rid in map_regions {
+                batch.push((5, rid));
+            }
+        }
         assets.raw.prefetch_groups(&batch);
 
         // 4c. Prefetch Index 8 sprites referenced by textured 3D models (boat planks, sails, walls)
@@ -654,6 +683,7 @@ impl<'a> SceneRenderer<'a> {
         let scene_gfx = &self.scene_graphics[scene_idx];
         let terrain_by_plane = &self.terrain_by_scene[scene_idx];
         let scenery_tracks = &self.scenery_by_scene[scene_idx];
+        let roof_obj_tiles = &self.roof_obj_tiles_by_scene[scene_idx];
 
         let cam = self.camera_at(t, width, height, cfg);
         let sky_rgb = if scene_gfx.renderer == ActiveRenderer::Hd117 {
@@ -716,25 +746,59 @@ impl<'a> SceneRenderer<'a> {
             .get("player")
             .and_then(|a| self.rec.sample_actor(a, t));
         let player_plane = player_sample.as_ref().map(|s| s.plane).unwrap_or(0).clamp(0, 3);
-        let (ptx, pty) = player_sample
+        let (px, py) = player_sample
             .as_ref()
-            .map(|s| (s.x.floor() as i32, s.y.floor() as i32))
-            .unwrap_or((scene.base_x + 52, scene.base_y + 52));
+            .map(|s| (s.x, s.y))
+            .unwrap_or((scene.base_x as f64 + 52.5, scene.base_y as f64 + 52.5));
+        let (ptx, pty) = (px.floor() as i32, py.floor() as i32);
 
-        // Hide upper-plane scenery if there is a true ceiling/upper floor directly above the player
-        // (ignoring bridge decks on physical plane 1 when the player is on logical plane 0).
-        let mut has_ceiling = false;
-        if player_plane < 3 {
-            'ceil: for dx in -3..=3 {
-                for dy in -3..=3 {
-                    let tx = ptx + dx;
-                    let ty = pty + dy;
-                    if player_plane == 0 && scene.terrain.is_bridge(tx, ty) {
-                        continue;
+        // Apply OSRS in-game roof visibility (`preferences.dat` `roofsHidden` + RuneLite `Roof Removal`):
+        // - `hide_all`: hide all upper-plane roofs/floors above `player_plane` (preserving `TILE_FLAG_LINK_BELOW` tall landmarks).
+        // - selective (`!hide_all`): hide upper-plane roofs when player is beneath a roof/ceiling or a roof sits between camera and player.
+        let tile_has_roof = |tx: i32, ty: i32| -> bool {
+            if !scene.instance {
+                let phys = scene.terrain.tile_plane(tx, ty, player_plane);
+                if (self.assets.map_tile_flags(tx, ty, phys) & 0x04) != 0 {
+                    return true;
+                }
+            }
+            if player_plane < 3 {
+                if !(player_plane == 0 && scene.terrain.is_bridge(tx, ty))
+                    && scene.terrain.tiles.contains_key(&(tx, ty, player_plane + 1))
+                {
+                    return true;
+                }
+                for up in (player_plane + 1)..=3 {
+                    if roof_obj_tiles.contains(&(tx, ty, up)) {
+                        return true;
                     }
-                    if scene.terrain.tiles.contains_key(&(tx, ty, player_plane + 1)) {
-                        has_ceiling = true;
-                        break 'ceil;
+                }
+            }
+            false
+        };
+
+        let mut hide_upper = self.roofs.hide_all;
+        if !hide_upper && player_plane < 3 {
+            if self.roofs.remove_above_player {
+                'ceil: for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if tile_has_roof(ptx + dx, pty + dy) {
+                            hide_upper = true;
+                            break 'ceil;
+                        }
+                    }
+                }
+            }
+            if !hide_upper && self.roofs.remove_between_camera {
+                let cam_tx = cam.x as f64 / 128.0;
+                let cam_ty = cam.z as f64 / 128.0;
+                for step in 1..=15 {
+                    let frac = step as f64 / 16.0;
+                    let rx = (px + (cam_tx - px) * frac).floor() as i32;
+                    let ry = (py + (cam_ty - py) * frac).floor() as i32;
+                    if tile_has_roof(rx, ry) {
+                        hide_upper = true;
+                        break;
                     }
                 }
             }
@@ -792,8 +856,13 @@ impl<'a> SceneRenderer<'a> {
             scene.terrain.surface_height(wx_tile, wy_tile, plane)
         };
 
-        // 1. Terrain triangles (only logical planes <= player_plane; bridges on physical plane 1 live in plane 0)
-        for plane_tris in terrain_by_plane.iter().take(player_plane as usize + 1) {
+        // 1. Terrain triangles (planes <= player_plane when roofs/upper floors are hidden; all planes when shown)
+        let terrain_planes_end = if hide_upper {
+            player_plane as usize + 1
+        } else {
+            terrain_by_plane.len()
+        };
+        for plane_tris in terrain_by_plane.iter().take(terrain_planes_end) {
             for tri in plane_tris {
                 let dx = tri.v0[0] - focus_x;
                 let dz = tri.v0[2] - focus_z;
@@ -890,8 +959,15 @@ impl<'a> SceneRenderer<'a> {
                 if player_plane != 0 {
                     continue;
                 }
-            } else if has_ceiling && ev.plane > player_plane {
-                continue;
+            } else if hide_upper && ev.plane > player_plane {
+                // Keep upper-plane landmarks flagged `TILE_FLAG_LINK_BELOW` (`0x08`) in OSRS Index 5 map terrain.
+                let link_below = !scene.instance && {
+                    let phys = scene.terrain.tile_plane(ev.x, ev.y, ev.plane);
+                    (self.assets.map_tile_flags(ev.x, ev.y, phys) & 0x08) != 0
+                };
+                if !link_below {
+                    continue;
+                }
             }
             let Some(def) = self.assets.object(ev.id) else {
                 continue;
@@ -944,19 +1020,45 @@ impl<'a> SceneRenderer<'a> {
             let Some(lit) = lit else {
                 continue;
             };
-            let wy = if under_bridge {
-                scene.terrain.physical_surface_height(cx_tile, cy_tile, 0) - (def.raise as f32)
+            let center_ground = if under_bridge {
+                scene.terrain.physical_surface_height(cx_tile, cy_tile, 0)
             } else {
-                scene.terrain.surface_height(cx_tile, cy_tile, ev.plane) - (def.raise as f32)
+                scene.terrain.surface_height(cx_tile, cy_tile, ev.plane)
             };
+            let wy = center_ground - (def.raise as f32);
+
+            let contour = if def.contoured_ground >= 0 {
+                Some(ContourSpec {
+                    terrain: &scene.terrain,
+                    min_tx: ev.x,
+                    min_ty: ev.y,
+                    max_tx: ev.x + sx.max(1) - 1,
+                    max_ty: ev.y + sy.max(1) - 1,
+                    logical_plane: ev.plane,
+                    under_bridge,
+                    cx_tile,
+                    cy_tile,
+                    center_ground,
+                    raise: def.raise as f32,
+                    contoured_ground: def.contoured_ground,
+                })
+            } else {
+                None
+            };
+            // Match OSRS / `3d-recorder` `ReplayRaster` (`floorLift = 2`): lift `type == 22` ground
+            // decorations slightly in view depth so contoured planks/paths/carpets never z-fight terrain.
+            let base_z_bias = if ev.obj_type == 22 { 2.5 } else { 0.0 };
 
             // World scenery models are already pre-shaded with `scene_gfx.lighting` inside `scenery_cache`.
-            submit_lit_model(
+            submit_lit_model_full(
                 &lit,
                 wx as f32,
                 wy,
                 wz as f32,
                 0,
+                0.0,
+                base_z_bias,
+                contour.as_ref(),
                 &cam,
                 &mut fb,
                 &mut transparent,
@@ -1636,32 +1738,26 @@ impl<'a> SceneRenderer<'a> {
         if def.object_models.is_empty() {
             return None;
         }
+        let eff_type = if obj_type == 11 {
+            10
+        } else if (5..=8).contains(&obj_type) {
+            4
+        } else {
+            obj_type
+        };
         let selected_ids: Vec<u32> = if let Some(ref types) = def.object_types {
-            let mut matched: Vec<u32> = types
+            let matched: Vec<u32> = types
                 .iter()
                 .zip(def.object_models.iter())
-                .filter(|&(&ty, _)| ty as i32 == obj_type)
+                .filter(|&(&ty, _)| ty as i32 == eff_type)
                 .map(|(_, &m)| m)
                 .collect();
-            if matched.is_empty() && obj_type == 11 {
-                matched = types
-                    .iter()
-                    .zip(def.object_models.iter())
-                    .filter(|&(&ty, _)| ty == 10)
-                    .map(|(_, &m)| m)
-                    .collect();
-            }
             if matched.is_empty() {
                 return None;
             }
             matched
         } else {
-            if obj_type != 10 && obj_type != 11 {
-                // Single-model objects without types apply to type 10/11
-                def.object_models.clone()
-            } else {
-                def.object_models.clone()
-            }
+            def.object_models.clone()
         };
 
         let mut loaded: Vec<Arc<ModelData>> = Vec::with_capacity(selected_ids.len());
@@ -1674,39 +1770,49 @@ impl<'a> SceneRenderer<'a> {
             return None;
         }
         let refs: Vec<&ModelData> = loaded.iter().map(|m| m.as_ref()).collect();
-        let mut md = if refs.len() == 1 {
-            (*refs[0]).clone()
-        } else {
-            ModelData::merge(&refs)
+        let build_part = |part_ori: i32| -> ModelData {
+            let mut m = if refs.len() == 1 {
+                (*refs[0]).clone()
+            } else {
+                ModelData::merge(&refs)
+            };
+            // Apply animation in unrotated local model space BEFORE orientation/mirroring
+            // so both classic transforms and Maya skeletal bind poses match the model's vertices.
+            match anim {
+                Some(SceneryAnim::Classic(fid)) => {
+                    if let Some(frame) = self.assets.frame(fid) {
+                        m.apply_frame(&frame);
+                    }
+                }
+                Some(SceneryAnim::Maya(maya_id, frame)) => {
+                    if let Some(maya) = self.assets.maya_anim(maya_id) {
+                        m.apply_maya_frame(&maya, frame);
+                    }
+                }
+                None => {}
+            }
+            let mirror = def.rotated ^ (part_ori > 3);
+            if mirror {
+                m.mirror_z();
+            }
+            if obj_type == 11 {
+                // Diagonal object: rotate 45° + quarter turns
+                m.rotate_y_90_ccw(part_ori & 3);
+                rotate_model_45(&mut m);
+            } else {
+                m.rotate_y_90_ccw(part_ori & 3);
+            }
+            m
         };
 
-        // Apply animation in unrotated local model space BEFORE orientation/mirroring
-        // so both classic transforms and Maya skeletal bind poses match the model's vertices.
-        match anim {
-            Some(SceneryAnim::Classic(fid)) => {
-                if let Some(frame) = self.assets.frame(fid) {
-                    md.apply_frame(&frame);
-                }
-            }
-            Some(SceneryAnim::Maya(maya_id, frame)) => {
-                if let Some(maya) = self.assets.maya_anim(maya_id) {
-                    md.apply_maya_frame(&maya, frame);
-                }
-            }
-            None => {}
-        }
-
-        let mirror = def.rotated ^ (orientation > 3);
-        if mirror {
-            md.mirror_z();
-        }
-        if obj_type == 11 {
-            // Diagonal object: rotate 45° + quarter turns
-            md.rotate_y_90_ccw(orientation & 3);
-            rotate_model_45(&mut md);
+        // OSRS L-corner walls (`type == 2`) combine two perpendicular wall arms (`ori+4` and `(ori+1)&3`).
+        let mut md = if eff_type == 2 {
+            let first = build_part(orientation + 4);
+            let second = build_part((orientation + 1) & 3);
+            ModelData::merge(&[&first, &second])
         } else {
-            md.rotate_y_90_ccw(orientation & 3);
-        }
+            build_part(orientation)
+        };
         md.paint(
             &def.recolor_from,
             &def.recolor_to,
@@ -2357,6 +2463,61 @@ fn submit_lit_model(
     );
 }
 
+/// Parameters for conforming a world scenery model's vertices to sloped OSRS terrain
+/// (`ObjectDef.contoured_ground >= 0`, opcodes 21 and 81).
+struct ContourSpec<'a> {
+    terrain: &'a TerrainData,
+    min_tx: i32,
+    min_ty: i32,
+    max_tx: i32,
+    max_ty: i32,
+    logical_plane: i32,
+    under_bridge: bool,
+    cx_tile: f64,
+    cy_tile: f64,
+    center_ground: f32,
+    raise: f32,
+    contoured_ground: i32,
+}
+
+impl<'a> ContourSpec<'a> {
+    #[inline]
+    fn vertex_world_y(&self, vx: f32, vy: f32, vz: f32) -> f32 {
+        let ux = self.cx_tile + (vx as f64) * (1.0 / 128.0);
+        let uy = self.cy_tile + (vz as f64) * (1.0 / 128.0);
+        let tx = (ux.floor() as i32).clamp(self.min_tx, self.max_tx);
+        let ty = (uy.floor() as i32).clamp(self.min_ty, self.max_ty);
+        let fx = ((ux - tx as f64) as f32).clamp(-0.5, 1.5);
+        let fy = ((uy - ty as f64) as f32).clamp(-0.5, 1.5);
+        let phys = if self.under_bridge {
+            0
+        } else {
+            self.terrain.tile_plane(tx, ty, self.logical_plane)
+        };
+        let h00 = self.terrain.physical_corner_height(tx, ty, phys);
+        let h10 = self.terrain.physical_corner_height(tx + 1, ty, phys);
+        let h11 = self.terrain.physical_corner_height(tx + 1, ty + 1, phys);
+        let h01 = self.terrain.physical_corner_height(tx, ty + 1, phys);
+        let h0 = h00 + (h10 - h00) * fx;
+        let h1 = h01 + (h11 - h01) * fx;
+        let local_ground = h0 + (h1 - h0) * fy;
+
+        if self.contoured_ground == 0 {
+            local_ground - self.raise + vy
+        } else {
+            let limit = self.contoured_ground as f32;
+            let height_above = -vy;
+            if height_above < limit {
+                let weight = ((limit - height_above) / limit).clamp(0.0, 1.0);
+                let blended = self.center_ground + (local_ground - self.center_ground) * weight;
+                blended - self.raise + vy
+            } else {
+                self.center_ground - self.raise + vy
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_lit_model_pitched(
     lit: &LitModel,
@@ -2365,6 +2526,47 @@ fn submit_lit_model_pitched(
     wz: f32,
     orientation: i32,
     pitch_rad: f32,
+    cam: &Camera,
+    fb: &mut FrameBuffer,
+    transparent: &mut Vec<(f32, WorldTri)>,
+    frame_textures: &mut FrameTextureMap,
+    assets: &AssetStore,
+    t: f64,
+    fog_start: f32,
+    fog_end: f32,
+    lighting: Option<&SceneLighting>,
+) {
+    submit_lit_model_full(
+        lit,
+        wx,
+        wy,
+        wz,
+        orientation,
+        pitch_rad,
+        0.0,
+        None,
+        cam,
+        fb,
+        transparent,
+        frame_textures,
+        assets,
+        t,
+        fog_start,
+        fog_end,
+        lighting,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_lit_model_full(
+    lit: &LitModel,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    orientation: i32,
+    pitch_rad: f32,
+    base_z_bias: f32,
+    contour: Option<&ContourSpec<'_>>,
     cam: &Camera,
     fb: &mut FrameBuffer,
     transparent: &mut Vec<(f32, WorldTri)>,
@@ -2399,11 +2601,17 @@ fn submit_lit_model_pitched(
             y = ny;
             z = nz;
         }
-        if ori == 0 {
-            [x + wx, y + wy, z + wz]
+        let (rx, rz) = if ori == 0 {
+            (x, z)
         } else {
-            [x * cos_o + z * sin_o + wx, y + wy, z * cos_o - x * sin_o + wz]
-        }
+            (x * cos_o + z * sin_o, z * cos_o - x * sin_o)
+        };
+        let world_y = if let Some(cs) = contour {
+            cs.vertex_world_y(rx, y, rz)
+        } else {
+            y + wy
+        };
+        [rx + wx, world_y, rz + wz]
     };
 
     // Match OSRS / `3d-recorder` `ReplayFaceOrder`: when a model mixes face priorities
@@ -2421,11 +2629,12 @@ fn submit_lit_model_pitched(
     let prio_end = if layered { max_prio } else { 0 };
 
     for pass_prio in prio_start..=prio_end {
-        let z_bias = if layered {
-            (pass_prio.saturating_sub(min_prio)) as f32 * 0.45
-        } else {
-            0.0
-        };
+        let z_bias = base_z_bias
+            + if layered {
+                (pass_prio.saturating_sub(min_prio)) as f32 * 0.45
+            } else {
+                0.0
+            };
         for &LitFace {
             i1,
             i2,
@@ -2612,23 +2821,48 @@ fn build_terrain_mesh(
 ) -> [Vec<WorldTri>; 4] {
     let mut by_plane: [Vec<WorldTri>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
-    for (&(wx, wy, phys_plane), entry) in &terrain.tiles {
+    // Sort deterministically by `(phys_plane, wx, wy)` so physical plane 0 water underneath
+    // a bridge is always emitted before the physical plane 1 bridge deck above it.
+    let mut ordered_keys: Vec<(i32, i32, i32)> = terrain.tiles.keys().copied().collect();
+    ordered_keys.sort_unstable_by_key(|&(wx, wy, p)| (p, wx, wy));
+
+    for (wx, wy, phys_plane) in ordered_keys {
+        let entry = &terrain.tiles[&(wx, wy, phys_plane)];
         // Match OSRS / `3d-recorder` `ReplayFloor` bridge rules:
         // - Physical corner heights are ALWAYS read on `phys_plane` (keeps bridge planks level).
         // - On bridge tiles, physical plane 0 (water/ground underneath) AND physical plane 1
         //   (the bridge deck) both render in logical plane 0 (`by_plane[0]`), while higher physical
         //   planes shift down by 1.
-        let logical_plane = if phys_plane > 0 && terrain.is_bridge(wx, wy) {
+        let is_bridge = terrain.is_bridge(wx, wy);
+        let logical_plane = if phys_plane > 0 && is_bridge {
             phys_plane - 1
         } else {
             phys_plane
         };
         let p_idx = logical_plane.clamp(0, 3) as usize;
         let tris = &mut by_plane[p_idx];
-        let h_sw = terrain.physical_corner_height(wx, wy, phys_plane);
-        let h_se = terrain.physical_corner_height(wx + 1, wy, phys_plane);
-        let h_ne = terrain.physical_corner_height(wx + 1, wy + 1, phys_plane);
-        let h_nw = terrain.physical_corner_height(wx, wy + 1, phys_plane);
+        let mut h_sw = terrain.physical_corner_height(wx, wy, phys_plane);
+        let mut h_se = terrain.physical_corner_height(wx + 1, wy, phys_plane);
+        let mut h_ne = terrain.physical_corner_height(wx + 1, wy + 1, phys_plane);
+        let mut h_nw = terrain.physical_corner_height(wx, wy + 1, phys_plane);
+        // If a flush bridge deck sits at the exact same elevation as plane-0 water underneath,
+        // apply a sub-unit lift so the deck cleanly wins depth over water.
+        if phys_plane == 1 && is_bridge {
+            let w_sw = terrain.physical_corner_height(wx, wy, 0);
+            let w_se = terrain.physical_corner_height(wx + 1, wy, 0);
+            let w_ne = terrain.physical_corner_height(wx + 1, wy + 1, 0);
+            let w_nw = terrain.physical_corner_height(wx, wy + 1, 0);
+            if (h_sw - w_sw).abs() < 0.05
+                && (h_se - w_se).abs() < 0.05
+                && (h_ne - w_ne).abs() < 0.05
+                && (h_nw - w_nw).abs() < 0.05
+            {
+                h_sw -= 0.5;
+                h_se -= 0.5;
+                h_ne -= 0.5;
+                h_nw -= 0.5;
+            }
+        }
         let corners = [h_sw, h_se, h_ne, h_nw];
 
         let bx = (wx as f32) * 128.0;
@@ -2940,5 +3174,50 @@ mod tests {
         assert!(kept.contains(&"npc:boss"), "multi-tile boss should never be culled");
         assert!(kept.contains(&"npc:jolly_jim"), "animating NPC should win shared NPC tile");
         assert!(!kept.contains(&"npc:idle_crew"), "idle NPC losing shared NPC tile should be culled");
+    }
+
+    #[test]
+    fn contour_spec_conforms_sloped_bridge_ramp_without_leaking_adjacent_ceiling() {
+        let mut terrain = TerrainData::default();
+        // Port Piscarilius bridge ramp tile (1815, 3747) next to non-bridge land tile (1814, 3747)
+        // whose physical plane 1 height is -304 (upper floor air height).
+        terrain.bridges.insert((1815, 3747));
+        terrain.heights.insert((1814, 3747, 1), -304);
+        terrain.heights.insert((1814, 3748, 1), -304);
+        terrain.heights.insert((1815, 3747, 1), -64);
+        terrain.heights.insert((1815, 3748, 1), -64);
+        terrain.heights.insert((1816, 3747, 1), -80);
+        terrain.heights.insert((1816, 3748, 1), -80);
+
+        let full = ContourSpec {
+            terrain: &terrain,
+            min_tx: 1815,
+            min_ty: 3747,
+            max_tx: 1815,
+            max_ty: 3747,
+            logical_plane: 0,
+            under_bridge: false,
+            cx_tile: 1815.5,
+            cy_tile: 3747.5,
+            center_ground: -72.0,
+            raise: 2.0,
+            contoured_ground: 0,
+        };
+        // West edge (-64), center (0), east edge (+64) smoothly slope from -66 to -74 to -82.
+        assert!((full.vertex_world_y(-64.0, 0.0, 0.0) - (-66.0)).abs() < 0.01);
+        assert!((full.vertex_world_y(0.0, 0.0, 0.0) - (-74.0)).abs() < 0.01);
+        assert!((full.vertex_world_y(64.0, 0.0, 0.0) - (-82.0)).abs() < 0.01);
+        // Tiny float overshoot past the west boundary must NOT sample adjacent tile's -304 height.
+        assert!((full.vertex_world_y(-64.1, 0.0, 0.0) - (-66.0)).abs() < 0.2);
+
+        // Opcode 81 height-faded contour (limit = 256): ground vertices follow slope, high vertices stay level.
+        let faded = ContourSpec {
+            contoured_ground: 256,
+            raise: 0.0,
+            ..full
+        };
+        assert!((faded.vertex_world_y(64.0, 0.0, 0.0) - (-80.0)).abs() < 0.01);
+        assert!((faded.vertex_world_y(64.0, -128.0, 0.0) - (-76.0 - 128.0)).abs() < 0.01);
+        assert!((faded.vertex_world_y(64.0, -256.0, 0.0) - (-72.0 - 256.0)).abs() < 0.01);
     }
 }

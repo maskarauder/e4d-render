@@ -68,6 +68,8 @@ pub struct AssetStore {
     framemaps: Mutex<HashMap<u32, Option<Arc<FramemapDef>>>>,
     frames: Mutex<HashMap<u32, Option<Arc<FrameDef>>>>,
     maya_anims: Mutex<HashMap<u32, Option<Arc<MayaAnimDef>>>>,
+    /// Index 5 per-region decoded `tileSettings` (`16384` bytes = `4 * 64 * 64`: `0x02` bridge, `0x04` roof, `0x08` link-below).
+    map_flags: Mutex<HashMap<u32, Option<Arc<Vec<u8>>>>>,
 }
 
 impl AssetStore {
@@ -90,6 +92,7 @@ impl AssetStore {
             framemaps: Mutex::new(HashMap::new()),
             frames: Mutex::new(HashMap::new()),
             maya_anims: Mutex::new(HashMap::new()),
+            map_flags: Mutex::new(HashMap::new()),
         }
     }
 
@@ -460,6 +463,52 @@ impl AssetStore {
         decoded
     }
 
+    /// Fetch and decode OSRS Index 5 map terrain `tileSettings` flags (`4 * 64 * 64` bytes) for
+    /// `region_id = ((rx << 8) | ry)`. Bit `0x02` = bridge, `0x04` = roof, `0x08` = link-below (`KEEP`).
+    pub fn map_region_flags(&self, region_id: u32) -> Option<Arc<Vec<u8>>> {
+        if let Some(v) = self.map_flags.lock().unwrap().get(&region_id) {
+            return v.clone();
+        }
+        let raw_bytes = self
+            .raw
+            .get_file(5, region_id, 0)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                // Fallback for pre-rev229 named Index 5 caches (`m{rx}_{ry}`).
+                let rx = region_id >> 8;
+                let ry = region_id & 0xFF;
+                let table = self.raw.get_reference_table(5).ok()?;
+                let hash = crate::cache::js5::js5_name_hash(&format!("m{}_{}", rx, ry));
+                let gid = *table.names.get(&hash)?;
+                self.raw.get_group_decompressed(5, gid).ok()
+            });
+        let decoded = raw_bytes
+            .as_deref()
+            .and_then(decode_map_terrain_flags)
+            .map(Arc::new);
+        self.map_flags
+            .lock()
+            .unwrap()
+            .insert(region_id, decoded.clone());
+        decoded
+    }
+
+    /// Look up OSRS Index 5 `tileSettings` bitmask at world `(wx, wy)` on physical plane `phys_plane`.
+    pub fn map_tile_flags(&self, wx: i32, wy: i32, phys_plane: i32) -> u8 {
+        if wx < 0 || wy < 0 || !(0..=3).contains(&phys_plane) {
+            return 0;
+        }
+        let region_id = (((wx >> 6) as u32) << 8) | ((wy >> 6) as u32);
+        let Some(flags) = self.map_region_flags(region_id) else {
+            return 0;
+        };
+        let idx = ((phys_plane as usize) << 12)
+            | (((wx & 63) as usize) << 6)
+            | ((wy & 63) as usize);
+        flags.get(idx).copied().unwrap_or(0)
+    }
+
     /// Evict heavy decoded geometry, animation, sprite, texture, and PCM audio caches from RAM after a
     /// render finishes so long-running desktop processes stay near ~80 MiB idle RAM even after
     /// visiting many different zones/raids. Small config definitions and Index 2/9 archives
@@ -508,7 +557,99 @@ impl AssetStore {
             p.clear();
             p.shrink_to_fit();
         }
+        {
+            let mut mf = self.map_flags.lock().unwrap();
+            evicted += mf.len();
+            mf.clear();
+            mf.shrink_to_fit();
+        }
         evicted += self.raw.trim_heavy_ram_caches();
         evicted
+    }
+}
+
+/// Decode per-tile OSRS `tileSettings` flags (`4 * 64 * 64` bytes) from an unencrypted Index 5 terrain file.
+/// Supports both rev 229+ 16-bit opcodes (`data.len() >= 32768`) and legacy 8-bit opcodes.
+pub fn decode_map_terrain_flags(data: &[u8]) -> Option<Vec<u8>> {
+    const TOTAL_TILES: usize = 4 * 64 * 64;
+    if data.len() < TOTAL_TILES || data.len() > 512 * 1024 {
+        return None;
+    }
+    let use_u16 = data.len() >= TOTAL_TILES * 2;
+    let mut flags = vec![0u8; TOTAL_TILES];
+    let mut p = 0usize;
+    for slot in &mut flags {
+        loop {
+            let code = if use_u16 {
+                if p + 2 > data.len() {
+                    return None;
+                }
+                let v = u16::from_be_bytes([data[p], data[p + 1]]);
+                p += 2;
+                v
+            } else {
+                if p >= data.len() {
+                    return None;
+                }
+                let v = data[p] as u16;
+                p += 1;
+                v
+            };
+            if code == 0 {
+                break;
+            }
+            if code == 1 {
+                if p >= data.len() {
+                    return None;
+                }
+                p += 1;
+                break;
+            }
+            if code <= 49 {
+                let skip = if use_u16 { 2 } else { 1 };
+                if p + skip > data.len() {
+                    return None;
+                }
+                p += skip;
+            } else if code <= 81 {
+                *slot = (code - 49) as u8;
+            }
+        }
+    }
+    Some(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_map_terrain_flags_parses_u16_roof_bridge_and_link_below() {
+        // Construct a minimal rev 229+ u16 terrain buffer for all 4*64*64 tiles.
+        let mut buf = Vec::with_capacity(16384 * 2 + 16);
+        let roof_tile = (1usize << 12) | (10 << 6) | 20;
+        let keep_tile = (2usize << 12) | (5 << 6) | 6;
+        for tile in 0..16384usize {
+            if tile == roof_tile {
+                // code 49 + (0x02 | 0x04) = 55 (bridge + roof)
+                buf.extend_from_slice(&55u16.to_be_bytes());
+                buf.extend_from_slice(&0u16.to_be_bytes());
+            } else if tile == keep_tile {
+                // overlay code 3 (u16 overlay id) + flag code 49 + 0x08 = 57 + height code 1
+                buf.extend_from_slice(&3u16.to_be_bytes());
+                buf.extend_from_slice(&123u16.to_be_bytes());
+                buf.extend_from_slice(&57u16.to_be_bytes());
+                buf.extend_from_slice(&1u16.to_be_bytes());
+                buf.push(16u8);
+            } else {
+                buf.extend_from_slice(&0u16.to_be_bytes());
+            }
+        }
+        let flags = decode_map_terrain_flags(&buf).expect("valid terrain buffer");
+        assert_eq!(flags[roof_tile], 0x06);
+        assert_eq!(flags[keep_tile], 0x08);
+        assert_eq!(flags[0], 0);
+        // Truncated buffer rejected safely
+        assert!(decode_map_terrain_flags(&buf[..buf.len() - 1]).is_none());
     }
 }

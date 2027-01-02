@@ -123,6 +123,41 @@ pub enum StarMode {
     Realistic,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoofMode {
+    /// Mirror the local OSRS client (`preferences.dat` `roofsHidden`) and RuneLite `Roof Removal` plugin settings.
+    #[default]
+    Auto,
+    /// Always hide roofs and upper floors above the player's plane (OSRS "Always hide roofs").
+    Hide,
+    /// Selectively hide roofs when the player is indoors or a roof blocks the camera-to-player view.
+    Selective,
+    /// Always show upper floors and roofs.
+    Show,
+}
+
+/// Concrete roof visibility rules resolved from `RoofMode`, OSRS `preferences.dat`, and RuneLite's `Roof Removal` plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedRoofSettings {
+    /// Always hide upper-plane scenery above `player_plane` (except `TILE_FLAG_LINK_BELOW` tall structures).
+    pub hide_all: bool,
+    /// Hide roofs when the player stands beneath a ceiling/roof (`ROOF_FLAG_POSITION` / OSRS indoor removal).
+    pub remove_above_player: bool,
+    /// Hide roofs lying between the camera and the player (`ROOF_FLAG_BETWEEN` / OSRS camera occlusion).
+    pub remove_between_camera: bool,
+}
+
+impl Default for ResolvedRoofSettings {
+    fn default() -> Self {
+        Self {
+            hide_all: false,
+            remove_above_player: true,
+            remove_between_camera: true,
+        }
+    }
+}
+
 /// Persisted user preference in `config.json` (and optional CLI overrides).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -158,6 +193,9 @@ pub struct GraphicsConfig {
     /// Explicit colorblind compensation override (applied even if `apply_colorblind` is false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colorblind_override: Option<ColorBlindMode>,
+    /// Roof visibility behavior (`auto` mirrors local OSRS `preferences.dat` + RuneLite `Roof Removal`).
+    #[serde(default)]
+    pub roofs: RoofMode,
 }
 
 impl GraphicsConfig {
@@ -203,6 +241,9 @@ pub struct ResolvedGraphicsProfile {
     pub override_sky: bool,
     /// Recording UTC epoch milliseconds used for real-time sun/moon & automatic season calculation.
     pub timestamp_utc_ms: i64,
+    /// Resolved roof visibility settings (always copied from OSRS/RuneLite even in Vanilla mode).
+    pub roofs: ResolvedRoofSettings,
+    pub roof_label: String,
 }
 
 impl Default for ResolvedGraphicsProfile {
@@ -238,6 +279,8 @@ impl ResolvedGraphicsProfile {
             default_sky_rgb: None,
             override_sky: false,
             timestamp_utc_ms: current_utc_millis(),
+            roofs: ResolvedRoofSettings::default(),
+            roof_label: "Selective".into(),
         }
     }
 
@@ -266,21 +309,22 @@ impl ResolvedGraphicsProfile {
     /// Resolve a `GraphicsConfig` against the user's local RuneLite profile and a recording timestamp.
     pub fn resolve(cfg: &GraphicsConfig, recording_utc_ms: Option<i64>) -> Self {
         let ts_ms = recording_utc_ms.unwrap_or_else(current_utc_millis);
+        let rl_dir_override = cfg.runelite_dir.as_deref().map(Path::new);
+        let rl = load_runelite_profile_properties(rl_dir_override, cfg.profile_name.as_deref());
+        let props = rl.as_ref().map(|(_, m)| m);
+        let (roofs, roof_label) = resolve_roof_settings(cfg.roofs, rl_dir_override, props);
+
         if !cfg.is_active() || cfg.mode == GraphicsMode::Vanilla {
             let mut v = Self::vanilla();
             v.timestamp_utc_ms = ts_ms;
+            v.roofs = roofs;
+            v.roof_label = roof_label;
             if let Some(cb) = cfg.colorblind_override {
                 v.colorblind_mode = cb;
             }
             return v;
         }
 
-        let rl = load_runelite_profile_properties(
-            cfg.runelite_dir.as_deref().map(Path::new),
-            cfg.profile_name.as_deref(),
-        );
-
-        let props = rl.as_ref().map(|(_, m)| m);
         let profile_name = rl
             .as_ref()
             .map(|(n, _)| n.as_str())
@@ -318,6 +362,8 @@ impl ResolvedGraphicsProfile {
         let mut out = Self::vanilla();
         out.renderer = renderer;
         out.timestamp_utc_ms = ts_ms;
+        out.roofs = roofs;
+        out.roof_label = roof_label;
 
         match renderer {
             ActiveRenderer::Vanilla => {
@@ -515,6 +561,142 @@ struct ProfileEntry {
 
 pub fn default_runelite_dir() -> Option<PathBuf> {
     crate::platform::user_home_dir().map(|h| h.join(".runelite"))
+}
+
+/// Parse OSRS `ClientPreferences` binary (`preferences.dat`) and return `roofsHidden`.
+///
+/// Format across OSRS client versions 2..=24:
+/// - `byte[0]`: preference format version (live OSRS currently uses `13`)
+/// - `byte[1]`: `roofsHidden` boolean (`1` = always hide roofs, `0` = selective roofs)
+pub fn parse_osrs_preferences_roofs_hidden(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let version = bytes[0];
+    if !(2..=24).contains(&version) {
+        return None;
+    }
+    match bytes[1] {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Locate and read the user's OSRS `preferences.dat` `roofsHidden` setting from RuneLite's
+/// jagexcache (`~/.runelite/jagexcache/oldschool/LIVE/preferences.dat`) or the standard home
+/// jagexcache (`~/jagexcache/oldschool/LIVE/preferences.dat`), preferring the newest copy.
+pub fn read_osrs_preferences_roofs_hidden(runelite_dir_override: Option<&Path>) -> Option<bool> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(rl_dir) = runelite_dir_override
+        .map(Path::to_path_buf)
+        .or_else(default_runelite_dir)
+    {
+        candidates.push(rl_dir.join("jagexcache").join("oldschool").join("LIVE").join("preferences.dat"));
+    }
+    if runelite_dir_override.is_none() {
+        if let Some(home) = crate::platform::user_home_dir() {
+            candidates.push(home.join("jagexcache").join("oldschool").join("LIVE").join("preferences.dat"));
+        }
+    }
+
+    let mut existing: Vec<(SystemTime, PathBuf)> = candidates
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    existing.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, path) in existing {
+        if let Ok(mut f) = fs::File::open(&path) {
+            let mut buf = Vec::new();
+            if f.by_ref().take(65_536).read_to_end(&mut buf).is_ok() {
+                if let Some(hidden) = parse_osrs_preferences_roofs_hidden(&buf) {
+                    return Some(hidden);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve roof visibility settings from `RoofMode`, local OSRS `preferences.dat`, and
+/// RuneLite's `Roof Removal` plugin properties.
+pub fn resolve_roof_settings(
+    mode: RoofMode,
+    runelite_dir_override: Option<&Path>,
+    props: Option<&HashMap<String, String>>,
+) -> (ResolvedRoofSettings, String) {
+    match mode {
+        RoofMode::Hide => (
+            ResolvedRoofSettings {
+                hide_all: true,
+                remove_above_player: true,
+                remove_between_camera: true,
+            },
+            "Hide (forced)".into(),
+        ),
+        RoofMode::Selective => (
+            ResolvedRoofSettings {
+                hide_all: false,
+                remove_above_player: true,
+                remove_between_camera: true,
+            },
+            "Selective (forced)".into(),
+        ),
+        RoofMode::Show => (
+            ResolvedRoofSettings {
+                hide_all: false,
+                remove_above_player: false,
+                remove_between_camera: false,
+            },
+            "Show (forced)".into(),
+        ),
+        RoofMode::Auto => {
+            if read_osrs_preferences_roofs_hidden(runelite_dir_override) == Some(true) {
+                return (
+                    ResolvedRoofSettings {
+                        hide_all: true,
+                        remove_above_player: true,
+                        remove_between_camera: true,
+                    },
+                    "Hide (OSRS in-game)".into(),
+                );
+            }
+            let roof_plugin = props
+                .and_then(|p| parse_bool_prop(p, "runelite.roofremovalplugin"))
+                .unwrap_or(false);
+            if roof_plugin {
+                let remove_above_player = props
+                    .and_then(|p| parse_bool_prop(p, "roofremoval.removePosition"))
+                    .unwrap_or(true);
+                let remove_between_camera = props
+                    .and_then(|p| parse_bool_prop(p, "roofremoval.removeBetween"))
+                    .unwrap_or(true);
+                return (
+                    ResolvedRoofSettings {
+                        hide_all: false,
+                        remove_above_player,
+                        remove_between_camera,
+                    },
+                    "Selective (RuneLite Roof Removal)".into(),
+                );
+            }
+            (
+                ResolvedRoofSettings {
+                    hide_all: false,
+                    remove_above_player: true,
+                    remove_between_camera: true,
+                },
+                "Selective (OSRS default)".into(),
+            )
+        }
+    }
 }
 
 fn load_runelite_profile_properties(
@@ -2382,5 +2564,61 @@ fn hsv_to_srgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
         3 => (p, q, v),
         4 => (t, p, v),
         _ => (v, p, q),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_osrs_preferences_roofs_hidden_validates_version_and_flag() {
+        // Real OSRS v13 preferences.dat with roofsHidden = true
+        let hidden = [13u8, 1, 1, 2, 0, 0, 0, 80, 0, 100];
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&hidden), Some(true));
+
+        // OSRS v13 preferences.dat with roofsHidden = false
+        let shown = [13u8, 0, 1, 2, 0, 0, 0, 80, 0, 100];
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&shown), Some(false));
+
+        // Legacy v5 still uses byte[1]
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&[5u8, 1]), Some(true));
+
+        // Truncated or out-of-range version/flag rejected cleanly
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&[13u8]), None);
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&[0u8, 1]), None);
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&[99u8, 1]), None);
+        assert_eq!(parse_osrs_preferences_roofs_hidden(&[13u8, 7]), None);
+    }
+
+    #[test]
+    fn resolve_roof_settings_honors_preferences_dat_and_runelite_roof_removal() {
+        let tmp = std::env::temp_dir().join(format!("e4d-roof-test-{}", std::process::id()));
+        let live_dir = tmp.join("jagexcache").join("oldschool").join("LIVE");
+        fs::create_dir_all(&live_dir).unwrap();
+        let pref_path = live_dir.join("preferences.dat");
+
+        // 1. OSRS native `roofsHidden = true` always hides all roofs
+        fs::write(&pref_path, [13u8, 1, 1, 2, 0]).unwrap();
+        let (s, _) = resolve_roof_settings(RoofMode::Auto, Some(&tmp), None);
+        assert!(s.hide_all);
+
+        // 2. OSRS `roofsHidden = false` + RuneLite Roof Removal plugin respects sub-toggles
+        fs::write(&pref_path, [13u8, 0, 1, 2, 0]).unwrap();
+        let mut props = HashMap::new();
+        props.insert("runelite.roofremovalplugin".into(), "true".into());
+        props.insert("roofremoval.removePosition".into(), "true".into());
+        props.insert("roofremoval.removeBetween".into(), "false".into());
+        let (s2, _) = resolve_roof_settings(RoofMode::Auto, Some(&tmp), Some(&props));
+        assert!(!s2.hide_all);
+        assert!(s2.remove_above_player);
+        assert!(!s2.remove_between_camera);
+
+        // 3. Explicit overrides take precedence over local files
+        fs::write(&pref_path, [13u8, 1, 1, 2, 0]).unwrap();
+        let (s_show, _) = resolve_roof_settings(RoofMode::Show, Some(&tmp), Some(&props));
+        assert!(!s_show.hide_all && !s_show.remove_above_player && !s_show.remove_between_camera);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

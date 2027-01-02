@@ -12,7 +12,7 @@ use e4d_render::config::{
 use e4d_render::e4d::Recording;
 use e4d_render::graphics::{
     describe_detected_runelite_graphics, ColorBlindMode, DaylightCycleMode, GraphicsConfig,
-    GraphicsMode, SeasonalTheme,
+    GraphicsMode, RoofMode, SeasonalTheme,
 };
 use e4d_render::platform::{
     default_desktop_data_dir, default_runelite_clips_dir, detach_background_console_if_needed,
@@ -178,6 +178,29 @@ impl From<CliColorBlind> for ColorBlindMode {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliRoofMode {
+    /// Mirror local OSRS in-game roof setting (preferences.dat) + RuneLite Roof Removal plugin
+    Auto,
+    /// Always hide roofs and upper floors above the player's plane
+    Hide,
+    /// Selectively hide roofs when indoors or blocking the camera view
+    Selective,
+    /// Always show upper floors and roofs
+    Show,
+}
+
+impl From<CliRoofMode> for RoofMode {
+    fn from(r: CliRoofMode) -> Self {
+        match r {
+            CliRoofMode::Auto => RoofMode::Auto,
+            CliRoofMode::Hide => RoofMode::Hide,
+            CliRoofMode::Selective => RoofMode::Selective,
+            CliRoofMode::Show => RoofMode::Show,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -289,6 +312,9 @@ enum Commands {
         /// Apply colorblind compensation filter (none, protanope, deuteranope, tritanope)
         #[arg(long, value_enum)]
         colorblind: Option<CliColorBlind>,
+        /// Roof visibility override (auto copies OSRS preferences.dat / RuneLite Roof Removal; hide; selective; show)
+        #[arg(long, value_enum, default_value_t = CliRoofMode::Auto)]
+        roofs: CliRoofMode,
     },
     /// Initialize a new private service configuration with a freshly generated SHA-256 route token
     Init {
@@ -537,6 +563,7 @@ fn main() -> Result<()> {
             fog_depth,
             draw_distance,
             colorblind,
+            roofs,
         } => {
             let (final_w, final_h) = if let Some(ref name) = res {
                 resolve_resolution_preset(name).with_context(|| {
@@ -570,6 +597,7 @@ fn main() -> Result<()> {
                 fog_depth,
                 draw_distance,
                 colorblind_override: colorblind.map(Into::into),
+                roofs: roofs.into(),
                 ..GraphicsConfig::default()
             };
 

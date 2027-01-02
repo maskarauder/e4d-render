@@ -256,6 +256,17 @@ pub fn decode_object(id: u32, bytes: &[u8]) -> Result<ObjectDef> {
                 let _ = r.read_u8()?;
             }
             96 => def.raise = r.read_u8()? as i32,
+            97 | 98 => {
+                let _ = r.read_u16()?;
+                let _ = r.read_u16()?;
+                if op == 98 {
+                    let _ = r.read_u24()?;
+                }
+                let len = r.read_u8()? as usize;
+                for _ in 0..=len {
+                    let _ = r.read_u24()?;
+                }
+            }
             100 => skip_entity_subop(&mut r)?,
             101 => skip_entity_cond_op(&mut r)?,
             102 => skip_entity_cond_subop(&mut r)?,
