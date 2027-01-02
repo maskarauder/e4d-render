@@ -140,7 +140,7 @@ impl Default for WorkerLimits {
             concurrency: 1,
             max_queue: 16,
             render_threads: 2,
-            render_timeout_secs: 90,
+            render_timeout_secs: 120,
             max_in_memory_revisions: 2,
             max_upload_bytes: 15 * 1024 * 1024,
             max_e4d_compressed_bytes: 5 * 1024 * 1024,
@@ -422,7 +422,8 @@ impl ServiceConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path)
             .with_context(|| format!("reading service config {}", path.display()))?;
-        let cfg: Self = serde_json::from_slice(&bytes)
+        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let cfg: Self = serde_json::from_slice(slice)
             .with_context(|| format!("parsing JSON service config {}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
@@ -743,6 +744,7 @@ impl ServiceConfig {
                 cache_id_override: None,
                 dump_frame_png: None,
                 deadline: None,
+                render_timeout: None,
                 low_priority: self.worker.low_priority,
                 graphics: self.graphics.clone(),
             },

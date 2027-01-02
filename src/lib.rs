@@ -77,7 +77,11 @@ pub struct RenderOptions {
     pub thumbnail_image: Option<std::path::PathBuf>,
     pub cache_id_override: Option<u32>,
     pub dump_frame_png: Option<(f64, std::path::PathBuf)>,
+    /// Optional overall hard deadline covering both prefetch and rendering.
     pub deadline: Option<Instant>,
+    /// Optional frame-rendering budget started AFTER OpenRS2 asset prefetch completes,
+    /// so cold cache downloads never steal time from dense-scene rendering.
+    pub render_timeout: Option<Duration>,
     /// Spawn child `ffmpeg` processes at lowered CPU priority (and hidden window on Windows).
     pub low_priority: bool,
     /// Optional RuneLite GPU / 117 HD graphics settings (defaults to classic OSRS software rendering).
@@ -181,8 +185,18 @@ pub fn render_recording_with_assets(
     }
     let (net_req_before, net_bytes_before) = assets.raw.network_stats();
 
+    let pool = if let Some(n) = opts.threads {
+        Some(rayon::ThreadPoolBuilder::new().num_threads(n.max(1)).build()?)
+    } else {
+        None
+    };
+
     let t1 = Instant::now();
-    SceneRenderer::prefetch_all_assets(rec, assets);
+    if let Some(ref p) = pool {
+        p.install(|| SceneRenderer::prefetch_all_assets(rec, assets));
+    } else {
+        SceneRenderer::prefetch_all_assets(rec, assets);
+    }
     let cache_time = t1.elapsed();
 
     if let Some(dl) = opts.deadline {
@@ -191,9 +205,25 @@ pub fn render_recording_with_assets(
         }
     }
 
+    // Start the dedicated render budget after asset prefetch completes so cold OpenRS2
+    // downloads never eat into frame rendering time.
+    let frame_deadline = match (
+        opts.render_timeout.map(|d| Instant::now() + d),
+        opts.deadline,
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
     let t2 = Instant::now();
     let resolved_gfx = ResolvedGraphicsProfile::resolve(&opts.graphics, rec.started_at_utc_ms);
-    let renderer = SceneRenderer::build_with_graphics(rec, assets, opts.show_hud, resolved_gfx);
+    let renderer = if let Some(ref p) = pool {
+        p.install(|| SceneRenderer::build_with_graphics(rec, assets, opts.show_hud, resolved_gfx))
+    } else {
+        SceneRenderer::build_with_graphics(rec, assets, opts.show_hud, resolved_gfx)
+    };
     let build_time = t2.elapsed();
 
     if let Some((dump_t, ref png_path)) = opts.dump_frame_png {
@@ -280,18 +310,12 @@ pub fn render_recording_with_assets(
         encoder.write_frame(thumb)?;
     }
 
-    let pool = if let Some(n) = opts.threads {
-        Some(rayon::ThreadPoolBuilder::new().num_threads(n.max(1)).build()?)
-    } else {
-        None
-    };
-
     // Render in bounded parallel batches so RAM stays small (~40 MB) even on constrained VPS instances.
     let batch_size = opts.threads.unwrap_or(8).clamp(2, 16);
     let dt = 1.0 / opts.fps as f64;
     let mut f = 0usize;
     while f < frame_count {
-        if let Some(dl) = opts.deadline {
+        if let Some(dl) = frame_deadline {
             if Instant::now() >= dl {
                 encoder.abort();
                 bail!(

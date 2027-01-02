@@ -62,6 +62,33 @@ pub struct LitModel {
     pub vy: Vec<f32>,
     pub vz: Vec<f32>,
     pub faces: Vec<LitFace>,
+    /// Origin-centered bounding sphere radius (invariant under arbitrary 3D rotation).
+    pub radius: f32,
+    /// Minimum face render priority across visible (`alpha < 255`) faces.
+    pub min_priority: u8,
+    /// Maximum face render priority across visible (`alpha < 255`) faces.
+    pub max_priority: u8,
+}
+
+fn compute_lit_model_bounds(vx: &[f32], vy: &[f32], vz: &[f32], faces: &[LitFace]) -> (f32, u8, u8) {
+    let mut max_r2 = 0.0f32;
+    for ((&x, &y), &z) in vx.iter().zip(vy.iter()).zip(vz.iter()) {
+        max_r2 = max_r2.max(x * x + y * y + z * z);
+    }
+    let mut min_prio = 11u8;
+    let mut max_prio = 0u8;
+    let mut any_vis = false;
+    for f in faces {
+        if f.alpha < 255 {
+            min_prio = min_prio.min(f.priority);
+            max_prio = max_prio.max(f.priority);
+            any_vis = true;
+        }
+    }
+    if !any_vis {
+        min_prio = 0;
+    }
+    (max_r2.sqrt(), min_prio, max_prio)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -561,6 +588,11 @@ impl ModelData {
             lit.faces = kept;
         }
 
+        let (radius, min_priority, max_priority) =
+            compute_lit_model_bounds(&lit.vx, &lit.vy, &lit.vz, &lit.faces);
+        lit.radius = radius;
+        lit.min_priority = min_priority;
+        lit.max_priority = max_priority;
         lit
     }
 
@@ -759,12 +791,21 @@ impl ModelData {
             orig_faces.push(i);
         }
 
+        let vx: Vec<f32> = self.vx.iter().map(|&v| v as f32).collect();
+        let vy: Vec<f32> = self.vy.iter().map(|&v| v as f32).collect();
+        let vz: Vec<f32> = self.vz.iter().map(|&v| v as f32).collect();
+        let (radius, min_priority, max_priority) =
+            compute_lit_model_bounds(&vx, &vy, &vz, &faces);
+
         (
             LitModel {
-                vx: self.vx.iter().map(|&v| v as f32).collect(),
-                vy: self.vy.iter().map(|&v| v as f32).collect(),
-                vz: self.vz.iter().map(|&v| v as f32).collect(),
+                vx,
+                vy,
+                vz,
                 faces,
+                radius,
+                min_priority,
+                max_priority,
             },
             orig_faces,
         )

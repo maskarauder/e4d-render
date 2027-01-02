@@ -233,8 +233,11 @@ async fn process_render_job(
 
     let rendered = tokio::task::spawn_blocking(move || -> Result<RenderedVideo> {
         let t_start = Instant::now();
-        let deadline = t_start + Duration::from_secs(timeout_secs);
-        render_opts.deadline = Some(deadline);
+        // Give OpenRS2 asset prefetch up to 60s of separate headroom while keeping the
+        // full `render_timeout_secs` budget dedicated to scene build + frame rendering.
+        let hard_deadline = t_start + Duration::from_secs(timeout_secs.saturating_add(60));
+        render_opts.deadline = Some(hard_deadline);
+        render_opts.render_timeout = Some(Duration::from_secs(timeout_secs));
 
         // Stage optional voice audio sidecar into a RAII-cleaned temp file for FFmpeg mixing.
         let mut _voice_guard: Option<TempFileGuard> = None;
@@ -315,7 +318,8 @@ async fn process_render_job(
         // Adaptive size-cap retry: if the MP4 exceeds Discord's ~9.5 MiB soft ceiling,
         // retry once with higher CRF and 75% resolution (rounded to even).
         if final_bytes > max_discord_bytes {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= hard_deadline {
                 bail!(
                     "rendered MP4 ({} bytes) exceeded Discord limit ({} bytes) with no time left to re-encode",
                     final_bytes,
@@ -323,6 +327,8 @@ async fn process_render_job(
                 );
             }
             let mut retry_opts = render_opts.clone();
+            retry_opts.deadline = Some(hard_deadline);
+            retry_opts.render_timeout = Some(hard_deadline.saturating_duration_since(now));
             retry_opts.crf = (retry_opts.crf + 5).min(32);
             retry_opts.width = ((retry_opts.width * 3) / 4).max(480) & !1;
             retry_opts.height = ((retry_opts.height * 3) / 4).max(270) & !1;

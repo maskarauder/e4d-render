@@ -16,6 +16,12 @@ pub struct Camera {
     pub focal: f32,
     pub cx: f32,
     pub cy: f32,
+    /// Horizontal frustum half-tangent (`cx / focal`) and secant (`sqrt(1 + half_tan_x^2)`).
+    pub half_tan_x: f32,
+    pub sec_x: f32,
+    /// Vertical frustum half-tangent (`cy / focal`) and secant (`sqrt(1 + half_tan_y^2)`).
+    pub half_tan_y: f32,
+    pub sec_y: f32,
 }
 
 impl Camera {
@@ -32,6 +38,11 @@ impl Camera {
     ) -> Self {
         let yr = yaw_2048 * (std::f32::consts::TAU / 2048.0);
         let pr = pitch_2048 * (std::f32::consts::TAU / 2048.0);
+        let cx = width as f32 * 0.5;
+        let cy = height as f32 * 0.5;
+        let inv_focal = 1.0 / focal.max(1e-4);
+        let half_tan_x = cx * inv_focal;
+        let half_tan_y = cy * inv_focal;
         Self {
             x,
             y,
@@ -41,9 +52,31 @@ impl Camera {
             sin_pitch: pr.sin(),
             cos_pitch: pr.cos(),
             focal,
-            cx: width as f32 * 0.5,
-            cy: height as f32 * 0.5,
+            cx,
+            cy,
+            half_tan_x,
+            sec_x: (1.0 + half_tan_x * half_tan_x).sqrt(),
+            half_tan_y,
+            sec_y: (1.0 + half_tan_y * half_tan_y).sqrt(),
         }
+    }
+
+    /// Conservative view-frustum test for a world-space bounding sphere.
+    /// Returns `false` only when the entire sphere lies outside `[NEAR_Z, far_z]` or the viewport.
+    #[inline]
+    pub fn sphere_visible(&self, wx: f32, wy: f32, wz: f32, radius: f32, far_z: f32) -> bool {
+        let v = self.world_to_view([wx, wy, wz]);
+        let r = radius + 4.0;
+        if v[2] + r < NEAR_Z || v[2] - r > far_z {
+            return false;
+        }
+        if v[0].abs() > v[2] * self.half_tan_x + r * self.sec_x {
+            return false;
+        }
+        if v[1].abs() > v[2] * self.half_tan_y + r * self.sec_y {
+            return false;
+        }
+        true
     }
 
     #[inline]
@@ -320,6 +353,48 @@ impl FrameBuffer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn draw_view_tri_tex_biased(
+        &mut self,
+        cam: &Camera,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        wy: [f32; 3],
+        c0: [u8; 3],
+        c1: [u8; 3],
+        c2: [u8; 3],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        uv2: [f32; 2],
+        tex: Option<(&TexturePixels, f32, f32)>,
+        double_sided: bool,
+        z_bias: f32,
+        fog_start: f32,
+        fog_end: f32,
+    ) {
+        self.draw_view_internal(
+            cam,
+            p0,
+            p1,
+            p2,
+            wy,
+            c0,
+            c1,
+            c2,
+            uv0,
+            uv1,
+            uv2,
+            0,
+            tex,
+            double_sided,
+            false,
+            z_bias,
+            fog_start,
+            fog_end,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_internal(
         &mut self,
         cam: &Camera,
@@ -334,7 +409,50 @@ impl FrameBuffer {
         let p0 = cam.world_to_view(tri.v0);
         let p1 = cam.world_to_view(tri.v1);
         let p2 = cam.world_to_view(tri.v2);
+        self.draw_view_internal(
+            cam,
+            p0,
+            p1,
+            p2,
+            [tri.v0[1], tri.v1[1], tri.v2[1]],
+            tri.c0,
+            tri.c1,
+            tri.c2,
+            tri.uv0,
+            tri.uv1,
+            tri.uv2,
+            tri.alpha,
+            tex,
+            double_sided,
+            transparent,
+            z_bias,
+            fog_start,
+            fog_end,
+        );
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_view_internal(
+        &mut self,
+        cam: &Camera,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        wy: [f32; 3],
+        c0: [u8; 3],
+        c1: [u8; 3],
+        c2: [u8; 3],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        uv2: [f32; 2],
+        alpha: u8,
+        tex: Option<(&TexturePixels, f32, f32)>,
+        double_sided: bool,
+        transparent: bool,
+        z_bias: f32,
+        fog_start: f32,
+        fog_end: f32,
+    ) {
         if p0[2] < NEAR_Z && p1[2] < NEAR_Z && p2[2] < NEAR_Z {
             return;
         }
@@ -347,34 +465,34 @@ impl FrameBuffer {
                 x: p0[0],
                 y: p0[1],
                 z: p0[2],
-                wy: tri.v0[1],
-                r: tri.c0[0] as f32,
-                g: tri.c0[1] as f32,
-                b: tri.c0[2] as f32,
-                u: tri.uv0[0],
-                v: tri.uv0[1],
+                wy: wy[0],
+                r: c0[0] as f32,
+                g: c0[1] as f32,
+                b: c0[2] as f32,
+                u: uv0[0],
+                v: uv0[1],
             },
             ClipVert {
                 x: p1[0],
                 y: p1[1],
                 z: p1[2],
-                wy: tri.v1[1],
-                r: tri.c1[0] as f32,
-                g: tri.c1[1] as f32,
-                b: tri.c1[2] as f32,
-                u: tri.uv1[0],
-                v: tri.uv1[1],
+                wy: wy[1],
+                r: c1[0] as f32,
+                g: c1[1] as f32,
+                b: c1[2] as f32,
+                u: uv1[0],
+                v: uv1[1],
             },
             ClipVert {
                 x: p2[0],
                 y: p2[1],
                 z: p2[2],
-                wy: tri.v2[1],
-                r: tri.c2[0] as f32,
-                g: tri.c2[1] as f32,
-                b: tri.c2[2] as f32,
-                u: tri.uv2[0],
-                v: tri.uv2[1],
+                wy: wy[2],
+                r: c2[0] as f32,
+                g: c2[1] as f32,
+                b: c2[2] as f32,
+                u: uv2[0],
+                v: uv2[1],
             },
         ];
 
@@ -426,7 +544,7 @@ impl FrameBuffer {
                 tex,
                 double_sided,
                 transparent,
-                tri.alpha,
+                alpha,
                 z_bias,
                 fog_start,
                 fog_end,
@@ -1237,5 +1355,33 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_sphere_visible_culls_outside_and_keeps_intersecting_frustum() {
+        // Looking along +Z (yaw = 0, pitch = 0), 960x540 viewport, focal = 480 (90° horiz FOV).
+        let cam = Camera::from_osrs(0.0, 0.0, 0.0, 0.0, 0.0, 480.0, 960, 540);
+        // Directly ahead
+        assert!(cam.sphere_visible(0.0, 0.0, 500.0, 50.0, 4000.0));
+        // Completely behind camera
+        assert!(!cam.sphere_visible(0.0, 0.0, -200.0, 50.0, 4000.0));
+        // Straddling near plane (z + r >= NEAR_Z)
+        assert!(cam.sphere_visible(0.0, 0.0, -10.0, 80.0, 4000.0));
+        // Completely past far plane
+        assert!(!cam.sphere_visible(0.0, 0.0, 4200.0, 100.0, 4000.0));
+        // Grazing far plane
+        assert!(cam.sphere_visible(0.0, 0.0, 4050.0, 100.0, 4000.0));
+        // Way off to the right (at z=500, right frustum edge is x=500)
+        assert!(!cam.sphere_visible(800.0, 0.0, 500.0, 50.0, 4000.0));
+        // Touching the right frustum edge (distance from plane = (550 - 500) / sqrt(2) = 35.4 < 50)
+        assert!(cam.sphere_visible(550.0, 0.0, 500.0, 50.0, 4000.0));
+        // Way above/below viewport (at z=500, half_tan_y = 270/480 = 0.5625 => edge at |y| = 281.25)
+        assert!(!cam.sphere_visible(0.0, 500.0, 500.0, 50.0, 4000.0));
+        assert!(cam.sphere_visible(0.0, 310.0, 500.0, 50.0, 4000.0));
     }
 }

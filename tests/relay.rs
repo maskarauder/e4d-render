@@ -176,6 +176,7 @@ fn trim_modes_preserve_tail_and_trigger() {
         cache_id_override: None,
         dump_frame_png: None,
         deadline: None,
+        render_timeout: None,
         low_priority: false,
         graphics: Default::default(),
     };
@@ -1342,4 +1343,30 @@ fn graphics_profile_loader_season_daylight_and_overrides() {
         },
     );
     assert_ne!(px, orig);
+}
+
+#[test]
+fn service_config_load_strips_utf8_bom() {
+    let dir = std::env::temp_dir().join(format!("e4d-bom-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("config.json");
+    let cfg = ServiceConfig {
+        routes: vec![RouteConfig {
+            id: "default".into(),
+            token_sha256: hash_token_hex("test-token-1234567890"),
+            discord_webhook_url:
+                "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345"
+                    .into(),
+            render: None,
+        }],
+        ..ServiceConfig::default()
+    };
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(&serde_json::to_vec_pretty(&cfg).unwrap());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let loaded = ServiceConfig::load(&path).expect("BOM-prefixed config.json should load cleanly");
+    assert_eq!(loaded.worker.render_timeout_secs, 120);
+    assert_eq!(loaded.routes.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

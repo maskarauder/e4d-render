@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::defs::{build_hsl_palette, ObjectDef};
@@ -105,11 +106,53 @@ type NpcBaseCache = Mutex<HashMap<u32, Option<Arc<(ModelData, i32, i32)>>>>;
 type SpotAnimMeshCache = Mutex<HashMap<(u32, i32), Option<Arc<LitModel>>>>;
 type FrameTextureMap = HashMap<i16, Option<(Arc<TexturePixels>, f32, f32)>>;
 
+/// 8x8-tile spatial chunk of pre-built terrain triangles with a conservative bounding sphere.
+struct TerrainChunk {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    tris: Vec<WorldTri>,
+}
+
+/// Lock-free pre-baked static scenery placement (never changes within its scene).
+struct StaticSceneryInstance {
+    lit: Arc<LitModel>,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    /// Tight world-space bounding sphere center & radius (accounts for prebaked contouring).
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    base_z_bias: f32,
+    link_below: bool,
+    /// Pre-computed per-vertex world Y coordinates ONLY for `contoured_ground >= 0` on non-flat tiles.
+    prebaked_world_y: Option<Vec<f32>>,
+}
+
+/// 8x8-tile spatial chunk of static scenery on a single logical plane.
+struct SceneryChunk {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    has_link_below: bool,
+    instances: Vec<StaticSceneryInstance>,
+}
+
+/// Per-scene pre-baked static scenery split by logical plane plus under-bridge placements.
+struct SceneStaticScenery {
+    by_plane: [Vec<SceneryChunk>; 4],
+    under_bridge: Vec<StaticSceneryInstance>,
+}
+
 pub struct SceneRenderer<'a> {
     pub rec: &'a Recording,
     pub assets: &'a AssetStore,
     pub palette: Vec<[u8; 3]>,
-    terrain_by_scene: Vec<[Vec<WorldTri>; 4]>,
+    terrain_by_scene: Vec<[Vec<TerrainChunk>; 4]>,
     /// Per-scene resolved GPU / 117 HD environment, sky dome, lighting, fog, and seasonal settings.
     scene_graphics: Vec<ResolvedSceneGraphics>,
     /// Per-scene pre-tinted seasonal foliage textures (`tex_id -> TexturePixels`, built once per scene).
@@ -118,8 +161,10 @@ pub struct SceneRenderer<'a> {
     scenery_cache: SceneryMeshCache,
     /// `(scene_idx, obj_id, obj_type, orientation, anim_id, frame_key, foliage_variant)` -> pre-lit animated scenery mesh
     anim_scenery_cache: AnimSceneryMeshCache,
-    /// Active scenery objects per scene grouped for fast per-frame iteration
-    scenery_by_scene: Vec<Vec<Vec<SceneryEvent>>>,
+    /// Pre-baked, spatially chunked, lock-free static scenery per scene.
+    static_scenery_by_scene: Vec<SceneStaticScenery>,
+    /// Dynamic / animated / mid-scene-spawning scenery tracks per scene.
+    dynamic_scenery_by_scene: Vec<Vec<Vec<SceneryEvent>>>,
     /// Per-scene tiles occupied by roof scenery (`obj_type` `12..=21` on `plane >= 1`) for selective roof fallback
     roof_obj_tiles_by_scene: Vec<HashSet<(i32, i32, i32)>>,
     /// Base un-animated NPC models by `npc_id`
@@ -158,7 +203,8 @@ impl<'a> SceneRenderer<'a> {
         let palette = build_hsl_palette(0.75);
         let roofs = graphics.roofs;
         let mut terrain_by_scene = Vec::with_capacity(rec.scenes.len());
-        let mut scenery_by_scene = Vec::with_capacity(rec.scenes.len());
+        let mut static_scenery_by_scene = Vec::with_capacity(rec.scenes.len());
+        let mut dynamic_scenery_by_scene = Vec::with_capacity(rec.scenes.len());
         let mut roof_obj_tiles_by_scene = Vec::with_capacity(rec.scenes.len());
         let mut scene_graphics = Vec::with_capacity(rec.scenes.len());
         let mut seasonal_textures = Vec::with_capacity(rec.scenes.len());
@@ -179,17 +225,253 @@ impl<'a> SceneRenderer<'a> {
                 &rec.place_id,
             );
             terrain_by_scene.push(build_terrain_mesh(&scene.terrain, &palette, assets, &sgfx));
+
             let mut tracks: Vec<Vec<SceneryEvent>> = scene.objects.values().cloned().collect();
             let mut roof_tiles: HashSet<(i32, i32, i32)> = HashSet::new();
-            for track in &mut tracks {
+            let mut static_events: Vec<(SceneryEvent, Arc<ObjectDef>, u8)> = Vec::new();
+            let mut dynamic_tracks: Vec<Vec<SceneryEvent>> = Vec::new();
+            let mut unique_static_keys: HashSet<(u32, i32, i32, u8)> = HashSet::new();
+            let mut static_defs: HashMap<u32, Arc<ObjectDef>> = HashMap::new();
+
+            for mut track in tracks.drain(..) {
                 track.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
                 for ev in track.iter() {
                     if ev.present && ev.plane > 0 && (12..=21).contains(&ev.obj_type) {
                         roof_tiles.insert((ev.x, ev.y, ev.plane));
                     }
                 }
+                let is_static_candidate = track.len() == 1
+                    && track[0].present
+                    && track[0].t <= scene.start_t + 1e-6
+                    && track[0].animation < 0;
+                if is_static_candidate {
+                    let ev = &track[0];
+                    if let Some(def) = assets.object(ev.id) {
+                        if def.animation_id < 0 {
+                            let foliage_variant = if sgfx.allow_seasonal_foliage
+                                && is_foliage_object_name(&def.name)
+                            {
+                                (((ev.x.wrapping_mul(73_856_093))
+                                    ^ (ev.y.wrapping_mul(19_349_663)))
+                                    & 3) as u8
+                            } else {
+                                0
+                            };
+                            unique_static_keys.insert((
+                                ev.id,
+                                ev.obj_type,
+                                ev.orientation,
+                                foliage_variant,
+                            ));
+                            static_defs.entry(ev.id).or_insert_with(|| Arc::clone(&def));
+                            static_events.push((track.pop().unwrap(), def, foliage_variant));
+                            continue;
+                        }
+                    } else {
+                        // Unknown object definition never renders; skip completely.
+                        continue;
+                    }
+                }
+                dynamic_tracks.push(track);
             }
-            scenery_by_scene.push(tracks);
+
+            // Build all unique static scenery `LitModel`s in parallel once per scene.
+            let unique_keys_vec: Vec<(u32, i32, i32, u8)> =
+                unique_static_keys.into_iter().collect();
+            let built_models: HashMap<(u32, i32, i32, u8), Option<Arc<LitModel>>> = unique_keys_vec
+                .par_iter()
+                .map(|&(id, obj_type, orientation, foliage_variant)| {
+                    let built = static_defs.get(&id).and_then(|def| {
+                        build_scenery_model_with_assets(
+                            assets,
+                            &palette,
+                            def,
+                            obj_type,
+                            orientation,
+                            None,
+                            Some(&sgfx),
+                            foliage_variant as u32,
+                        )
+                        .map(Arc::new)
+                    });
+                    ((id, obj_type, orientation, foliage_variant), built)
+                })
+                .collect();
+
+            // Pack static placements into 8x8-tile spatial chunks with tight bounding spheres
+            // and pre-baked contoured world-Y (only for objects on sloped tiles).
+            let mut plane_maps: [BTreeMap<(i32, i32), ChunkAccum>; 4] = [
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ];
+            let mut under_bridge_static: Vec<StaticSceneryInstance> = Vec::new();
+
+            for (ev, def, foliage_variant) in static_events {
+                let Some(Some(lit)) =
+                    built_models.get(&(ev.id, ev.obj_type, ev.orientation, foliage_variant))
+                else {
+                    continue;
+                };
+                if lit.vx.is_empty() || lit.faces.is_empty() {
+                    continue;
+                }
+                let (sx, sy) = if (ev.orientation & 1) == 1 {
+                    (def.size_y, def.size_x)
+                } else {
+                    (def.size_x, def.size_y)
+                };
+                let cx_tile = ev.x as f64 + sx as f64 * 0.5;
+                let cy_tile = ev.y as f64 + sy as f64 * 0.5;
+                let wx = (cx_tile * 128.0) as f32;
+                let wz = (cy_tile * 128.0) as f32;
+                let under_bridge = ev.plane == 3 && scene.terrain.is_bridge(ev.x, ev.y);
+                let center_ground = if under_bridge {
+                    scene.terrain.physical_surface_height(cx_tile, cy_tile, 0)
+                } else {
+                    scene.terrain.surface_height(cx_tile, cy_tile, ev.plane)
+                };
+                let wy = center_ground - (def.raise as f32);
+                let link_below = !under_bridge && !scene.instance && ev.plane > 0 && {
+                    let phys = scene.terrain.tile_plane(ev.x, ev.y, ev.plane);
+                    (assets.map_tile_flags(ev.x, ev.y, phys) & 0x08) != 0
+                };
+
+                let prebaked_world_y = if def.contoured_ground >= 0 {
+                    let max_tx = ev.x + sx.max(1) - 1;
+                    let max_ty = ev.y + sy.max(1) - 1;
+                    if footprint_is_flat(
+                        &scene.terrain,
+                        ev.x,
+                        ev.y,
+                        max_tx,
+                        max_ty,
+                        ev.plane,
+                        under_bridge,
+                        center_ground,
+                    ) {
+                        None
+                    } else {
+                        let cs = ContourSpec {
+                            terrain: &scene.terrain,
+                            min_tx: ev.x,
+                            min_ty: ev.y,
+                            max_tx,
+                            max_ty,
+                            logical_plane: ev.plane,
+                            under_bridge,
+                            cx_tile,
+                            cy_tile,
+                            center_ground,
+                            raise: def.raise as f32,
+                            contoured_ground: def.contoured_ground,
+                        };
+                        let ys: Vec<f32> = (0..lit.vx.len())
+                            .map(|vi| cs.vertex_world_y(lit.vx[vi], lit.vy[vi], lit.vz[vi]))
+                            .collect();
+                        Some(ys)
+                    }
+                } else {
+                    None
+                };
+
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                let mut min_z = f32::INFINITY;
+                let mut max_z = f32::NEG_INFINITY;
+                if let Some(ref ys) = prebaked_world_y {
+                    for (vi, &py) in ys.iter().enumerate().take(lit.vx.len()) {
+                        let px = lit.vx[vi] + wx;
+                        let pz = lit.vz[vi] + wz;
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                        min_z = min_z.min(pz);
+                        max_z = max_z.max(pz);
+                    }
+                } else {
+                    for vi in 0..lit.vx.len() {
+                        let px = lit.vx[vi] + wx;
+                        let py = lit.vy[vi] + wy;
+                        let pz = lit.vz[vi] + wz;
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                        min_z = min_z.min(pz);
+                        max_z = max_z.max(pz);
+                    }
+                }
+                let icx = 0.5 * (min_x + max_x);
+                let icy = 0.5 * (min_y + max_y);
+                let icz = 0.5 * (min_z + max_z);
+                let dx = max_x - icx;
+                let dy = max_y - icy;
+                let dz = max_z - icz;
+                let iradius = (dx * dx + dy * dy + dz * dz).sqrt();
+                let base_z_bias = if ev.obj_type == 22 { 2.5 } else { 0.0 };
+
+                let inst = StaticSceneryInstance {
+                    lit: Arc::clone(lit),
+                    wx,
+                    wy,
+                    wz,
+                    cx: icx,
+                    cy: icy,
+                    cz: icz,
+                    radius: iradius,
+                    base_z_bias,
+                    link_below,
+                    prebaked_world_y,
+                };
+                if under_bridge {
+                    under_bridge_static.push(inst);
+                } else {
+                    let p_idx = ev.plane.clamp(0, 3) as usize;
+                    let key = (ev.x.div_euclid(8), ev.y.div_euclid(8));
+                    let acc = plane_maps[p_idx].entry(key).or_default();
+                    acc.min_x = acc.min_x.min(min_x);
+                    acc.max_x = acc.max_x.max(max_x);
+                    acc.min_y = acc.min_y.min(min_y);
+                    acc.max_y = acc.max_y.max(max_y);
+                    acc.min_z = acc.min_z.min(min_z);
+                    acc.max_z = acc.max_z.max(max_z);
+                    acc.has_link_below |= link_below;
+                    acc.instances.push(inst);
+                }
+            }
+
+            let by_plane: [Vec<SceneryChunk>; 4] = std::array::from_fn(|p_idx| {
+                std::mem::take(&mut plane_maps[p_idx])
+                    .into_values()
+                    .map(|acc| {
+                        let cx = 0.5 * (acc.min_x + acc.max_x);
+                        let cy = 0.5 * (acc.min_y + acc.max_y);
+                        let cz = 0.5 * (acc.min_z + acc.max_z);
+                        let dx = acc.max_x - cx;
+                        let dy = acc.max_y - cy;
+                        let dz = acc.max_z - cz;
+                        SceneryChunk {
+                            cx,
+                            cy,
+                            cz,
+                            radius: (dx * dx + dy * dy + dz * dz).sqrt(),
+                            has_link_below: acc.has_link_below,
+                            instances: acc.instances,
+                        }
+                    })
+                    .collect()
+            });
+
+            static_scenery_by_scene.push(SceneStaticScenery {
+                by_plane,
+                under_bridge: under_bridge_static,
+            });
+            dynamic_scenery_by_scene.push(dynamic_tracks);
             roof_obj_tiles_by_scene.push(roof_tiles);
 
             // Pre-tint seasonal foliage textures once per scene (zero per-frame overhead).
@@ -219,7 +501,7 @@ impl<'a> SceneRenderer<'a> {
         let default_fog_end = scene_graphics.first().map(|g| g.fog_end).unwrap_or(5800.0);
 
         let hud = if show_hud {
-            HudRenderer::build(rec)
+            HudRenderer::build(rec, &palette)
         } else {
             HudRenderer::empty()
         };
@@ -233,7 +515,8 @@ impl<'a> SceneRenderer<'a> {
             seasonal_textures,
             scenery_cache: Mutex::new(HashMap::new()),
             anim_scenery_cache: Mutex::new(HashMap::new()),
-            scenery_by_scene,
+            static_scenery_by_scene,
+            dynamic_scenery_by_scene,
             roof_obj_tiles_by_scene,
             npc_base_cache: Mutex::new(HashMap::new()),
             player_base_cache: Mutex::new(HashMap::new()),
@@ -537,26 +820,50 @@ impl<'a> SceneRenderer<'a> {
             batch.push((13, fnt));
         }
         if !map_regions.is_empty() {
-            batch.push((255, 5));
-            for rid in map_regions {
-                batch.push((5, rid));
+            // Check Index 5 reference table before queuing region groups so non-existent
+            // ocean/void regions never fire repeated 404 HTTP requests to OpenRS2.
+            assets.raw.prefetch_groups(&[(255, 5)]);
+            if let Ok(table) = assets.raw.get_reference_table(5) {
+                for rid in map_regions {
+                    if table.groups.contains_key(&rid) {
+                        batch.push((5, rid));
+                    } else {
+                        let rx = rid >> 8;
+                        let ry = rid & 0xFF;
+                        let hash = crate::cache::js5::js5_name_hash(&format!("m{}_{}", rx, ry));
+                        if let Some(&gid) = table.names.get(&hash) {
+                            batch.push((5, gid));
+                        }
+                    }
+                }
             }
         }
         assets.raw.prefetch_groups(&batch);
 
-        // 4c. Prefetch Index 8 sprites referenced by textured 3D models (boat planks, sails, walls)
-        let mut model_tex_sprites: HashSet<u32> = HashSet::new();
-        for m in model_ids {
-            if let Some(md) = assets.model(m) {
-                if let Some(ref ftex) = md.face_textures {
-                    for &tid in ftex {
-                        if tid >= 0 {
-                            if let Some(tdef) = assets.texture(tid as u32) {
-                                model_tex_sprites.insert(tdef.sprite_id as u32);
+        // 4c. Decode models in parallel and prefetch Index 8 sprites referenced by textured 3D models.
+        let model_id_vec: Vec<u32> = model_ids.into_iter().collect();
+        let model_tex_ids: HashSet<u32> = model_id_vec
+            .par_iter()
+            .fold(HashSet::new, |mut acc, &m| {
+                if let Some(md) = assets.model(m) {
+                    if let Some(ref ftex) = md.face_textures {
+                        for &tid in ftex {
+                            if tid >= 0 {
+                                acc.insert(tid as u32);
                             }
                         }
                     }
                 }
+                acc
+            })
+            .reduce(HashSet::new, |mut a, b| {
+                a.extend(b);
+                a
+            });
+        let mut model_tex_sprites: HashSet<u32> = HashSet::new();
+        for tid in model_tex_ids {
+            if let Some(tdef) = assets.texture(tid) {
+                model_tex_sprites.insert(tdef.sprite_id as u32);
             }
         }
         if !model_tex_sprites.is_empty() {
@@ -682,7 +989,8 @@ impl<'a> SceneRenderer<'a> {
         let scene = &self.rec.scenes[scene_idx];
         let scene_gfx = &self.scene_graphics[scene_idx];
         let terrain_by_plane = &self.terrain_by_scene[scene_idx];
-        let scenery_tracks = &self.scenery_by_scene[scene_idx];
+        let static_scenery = &self.static_scenery_by_scene[scene_idx];
+        let dynamic_scenery_tracks = &self.dynamic_scenery_by_scene[scene_idx];
         let roof_obj_tiles = &self.roof_obj_tiles_by_scene[scene_idx];
 
         let cam = self.camera_at(t, width, height, cfg);
@@ -693,9 +1001,13 @@ impl<'a> SceneRenderer<'a> {
         };
         let mut fb = FrameBuffer::new_with_graphics(width, height, sky_rgb, &cam, scene_gfx);
         let mut transparent: Vec<(f32, WorldTri)> = Vec::with_capacity(1024);
+        let mut vert_buf: Vec<[f32; 3]> = Vec::with_capacity(512);
+        let mut view_buf: Vec<[f32; 3]> = Vec::with_capacity(512);
 
         let fog_start = scene_gfx.fog_start;
         let fog_end = scene_gfx.fog_end;
+        let far_z = fog_end + 400.0;
+        let cull_radius = fog_end + 600.0;
         let lighting = scene_gfx.lighting.as_ref();
 
         // 0. Optional captured 3D OSRS skybox mesh (`osrs.skybox`) when GPU/117 HD is active
@@ -856,22 +1168,38 @@ impl<'a> SceneRenderer<'a> {
             scene.terrain.surface_height(wx_tile, wy_tile, plane)
         };
 
-        // 1. Terrain triangles (planes <= player_plane when roofs/upper floors are hidden; all planes when shown)
+        // 1. Terrain triangles (8x8-tile frustum-culled chunks; planes <= player_plane when roofs/upper floors are hidden)
         let terrain_planes_end = if hide_upper {
             player_plane as usize + 1
         } else {
             terrain_by_plane.len()
         };
-        for plane_tris in terrain_by_plane.iter().take(terrain_planes_end) {
-            for tri in plane_tris {
-                let dx = tri.v0[0] - focus_x;
-                let dz = tri.v0[2] - focus_z;
-                if dx * dx + dz * dz > cull_radius_sq {
+        for plane_chunks in terrain_by_plane.iter().take(terrain_planes_end) {
+            for chunk in plane_chunks {
+                if !cam.sphere_visible(chunk.cx, chunk.cy, chunk.cz, chunk.radius, far_z) {
                     continue;
                 }
-                let tex = resolve_tex(tri.tex_id, &mut frame_textures);
-                let tex_ref = tex.as_ref().map(|(tp, du, dv)| (tp.as_ref(), *du, *dv));
-                fb.draw_world_tri_tex(&cam, tri, tex_ref, true, fog_start, fog_end);
+                let cdx = chunk.cx - focus_x;
+                let cdz = chunk.cz - focus_z;
+                let cdist_sq = cdx * cdx + cdz * cdz;
+                let max_r = cull_radius + chunk.radius;
+                if cdist_sq > max_r * max_r {
+                    continue;
+                }
+                let min_r = (cull_radius - chunk.radius).max(0.0);
+                let check_per_tri = cdist_sq > min_r * min_r;
+                for tri in &chunk.tris {
+                    if check_per_tri {
+                        let dx = tri.v0[0] - focus_x;
+                        let dz = tri.v0[2] - focus_z;
+                        if dx * dx + dz * dz > cull_radius_sq {
+                            continue;
+                        }
+                    }
+                    let tex = resolve_tex(tri.tex_id, &mut frame_textures);
+                    let tex_ref = tex.as_ref().map(|(tp, du, dv)| (tp.as_ref(), *du, *dv));
+                    fb.draw_world_tri_tex(&cam, tri, tex_ref, true, fog_start, fog_end);
+                }
             }
         }
 
@@ -938,14 +1266,107 @@ impl<'a> SceneRenderer<'a> {
                             fog_start,
                             fog_end,
                             None,
+                            &mut vert_buf,
+                            &mut view_buf,
                         );
                     }
                 }
             }
         }
 
-        // 2. Scenery objects (including under-bridge displaced plane-3 objects & animated world scenery)
-        for track in scenery_tracks {
+        // 2a. Pre-baked lock-free static scenery chunks (8x8-tile frustum-culled, pre-contoured)
+        for (plane_idx, plane_chunks) in static_scenery.by_plane.iter().enumerate() {
+            let upper = (plane_idx as i32) > player_plane;
+            let only_link_below = upper && hide_upper;
+            for chunk in plane_chunks {
+                if only_link_below && !chunk.has_link_below {
+                    continue;
+                }
+                if !cam.sphere_visible(chunk.cx, chunk.cy, chunk.cz, chunk.radius, far_z) {
+                    continue;
+                }
+                let cdx = chunk.cx - focus_x;
+                let cdz = chunk.cz - focus_z;
+                let max_r = cull_radius + chunk.radius;
+                if cdx * cdx + cdz * cdz > max_r * max_r {
+                    continue;
+                }
+                for inst in &chunk.instances {
+                    if only_link_below && !inst.link_below {
+                        continue;
+                    }
+                    let dx = inst.wx - focus_x;
+                    let dz = inst.wz - focus_z;
+                    if dx * dx + dz * dz > cull_radius_sq {
+                        continue;
+                    }
+                    if !cam.sphere_visible(inst.cx, inst.cy, inst.cz, inst.radius, far_z) {
+                        continue;
+                    }
+                    submit_lit_model_full(
+                        &inst.lit,
+                        inst.wx,
+                        inst.wy,
+                        inst.wz,
+                        0,
+                        0.0,
+                        inst.base_z_bias,
+                        None,
+                        inst.prebaked_world_y.as_deref(),
+                        false,
+                        &cam,
+                        &mut fb,
+                        &mut transparent,
+                        &mut frame_textures,
+                        self.assets,
+                        t,
+                        fog_start,
+                        fog_end,
+                        None,
+                        &mut vert_buf,
+                        &mut view_buf,
+                    );
+                }
+            }
+        }
+        if player_plane == 0 {
+            for inst in &static_scenery.under_bridge {
+                let dx = inst.wx - focus_x;
+                let dz = inst.wz - focus_z;
+                if dx * dx + dz * dz > cull_radius_sq {
+                    continue;
+                }
+                if !cam.sphere_visible(inst.cx, inst.cy, inst.cz, inst.radius, far_z) {
+                    continue;
+                }
+                submit_lit_model_full(
+                    &inst.lit,
+                    inst.wx,
+                    inst.wy,
+                    inst.wz,
+                    0,
+                    0.0,
+                    inst.base_z_bias,
+                    None,
+                    inst.prebaked_world_y.as_deref(),
+                    false,
+                    &cam,
+                    &mut fb,
+                    &mut transparent,
+                    &mut frame_textures,
+                    self.assets,
+                    t,
+                    fog_start,
+                    fog_end,
+                    None,
+                    &mut vert_buf,
+                    &mut view_buf,
+                );
+            }
+        }
+
+        // 2b. Dynamic / animated / mid-scene-spawning scenery tracks
+        for track in dynamic_scenery_tracks {
             let idx = track.partition_point(|e| e.t <= t);
             if idx == 0 {
                 continue;
@@ -1059,6 +1480,8 @@ impl<'a> SceneRenderer<'a> {
                 0.0,
                 base_z_bias,
                 contour.as_ref(),
+                None,
+                true,
                 &cam,
                 &mut fb,
                 &mut transparent,
@@ -1068,10 +1491,12 @@ impl<'a> SceneRenderer<'a> {
                 fog_start,
                 fog_end,
                 None,
+                &mut vert_buf,
+                &mut view_buf,
             );
         }
 
-        // 2b. Ground items / loot drops (`osrs.ground_items`, up to 4 stacked items per tile)
+        // 2c. Ground items / loot drops (`osrs.ground_items`, up to 4 stacked items per tile)
         if !scene.ground_items.is_empty() {
             let mut piles: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
             for gi in &scene.ground_items {
@@ -1091,6 +1516,9 @@ impl<'a> SceneRenderer<'a> {
                     continue;
                 }
                 let base_y = standing_height(cx_tile, cy_tile, gplane);
+                if !cam.sphere_visible(wx, base_y - 32.0, wz, 140.0, far_z) {
+                    continue;
+                }
                 let start = items.len().saturating_sub(4);
                 for (stack_idx, &item_id) in items[start..].iter().enumerate() {
                     if let Some(lit) = self.get_ground_item_model(item_id) {
@@ -1109,6 +1537,8 @@ impl<'a> SceneRenderer<'a> {
                             fog_start,
                             fog_end,
                             lighting,
+                            &mut vert_buf,
+                            &mut view_buf,
                         );
                     }
                 }
@@ -1187,6 +1617,11 @@ impl<'a> SceneRenderer<'a> {
         let visible_indices = select_visible_actor_indices(&candidates);
         for idx in visible_indices {
             let c = &candidates[idx];
+            // Frustum-cull actors before cloning, animating, and lighting their meshes.
+            let actor_cull_r = (c.npc_size.max(1) as f32) * 160.0 + 260.0;
+            if !cam.sphere_visible(c.wx, c.wy - 110.0, c.wz, actor_cull_r, far_z) {
+                continue;
+            }
             let lit = if c.is_human_player {
                 self.build_player_lit(
                     c.aid,
@@ -1227,6 +1662,8 @@ impl<'a> SceneRenderer<'a> {
                     fog_start,
                     fog_end,
                     lighting,
+                    &mut vert_buf,
+                    &mut view_buf,
                 );
             }
 
@@ -1249,6 +1686,8 @@ impl<'a> SceneRenderer<'a> {
                         fog_start,
                         fog_end,
                         None,
+                        &mut vert_buf,
+                        &mut view_buf,
                     );
                 }
             }
@@ -1287,6 +1726,8 @@ impl<'a> SceneRenderer<'a> {
                     fog_start,
                     fog_end,
                     None,
+                    &mut vert_buf,
+                    &mut view_buf,
                 );
             }
         }
@@ -1358,6 +1799,8 @@ impl<'a> SceneRenderer<'a> {
                     fog_start,
                     fog_end,
                     None,
+                    &mut vert_buf,
+                    &mut view_buf,
                 );
             }
         }
@@ -1737,117 +2180,16 @@ impl<'a> SceneRenderer<'a> {
         scene_gfx: Option<&ResolvedSceneGraphics>,
         foliage_variant: u32,
     ) -> Option<LitModel> {
-        if def.object_models.is_empty() {
-            return None;
-        }
-        let eff_type = if obj_type == 11 {
-            10
-        } else if (5..=8).contains(&obj_type) {
-            4
-        } else {
-            obj_type
-        };
-        let selected_ids: Vec<u32> = if let Some(ref types) = def.object_types {
-            let matched: Vec<u32> = types
-                .iter()
-                .zip(def.object_models.iter())
-                .filter(|&(&ty, _)| ty as i32 == eff_type)
-                .map(|(_, &m)| m)
-                .collect();
-            if matched.is_empty() {
-                return None;
-            }
-            matched
-        } else {
-            def.object_models.clone()
-        };
-
-        let mut loaded: Vec<Arc<ModelData>> = Vec::with_capacity(selected_ids.len());
-        for mid in selected_ids {
-            if let Some(m) = self.assets.model(mid) {
-                loaded.push(m);
-            }
-        }
-        if loaded.is_empty() {
-            return None;
-        }
-        let refs: Vec<&ModelData> = loaded.iter().map(|m| m.as_ref()).collect();
-        let build_part = |part_ori: i32| -> ModelData {
-            let mut m = if refs.len() == 1 {
-                (*refs[0]).clone()
-            } else {
-                ModelData::merge(&refs)
-            };
-            // Apply animation in unrotated local model space BEFORE orientation/mirroring
-            // so both classic transforms and Maya skeletal bind poses match the model's vertices.
-            match anim {
-                Some(SceneryAnim::Classic(fid)) => {
-                    if let Some(frame) = self.assets.frame(fid) {
-                        m.apply_frame(&frame);
-                    }
-                }
-                Some(SceneryAnim::Maya(maya_id, frame)) => {
-                    if let Some(maya) = self.assets.maya_anim(maya_id) {
-                        m.apply_maya_frame(&maya, frame);
-                    }
-                }
-                None => {}
-            }
-            let mirror = def.rotated ^ (part_ori > 3);
-            if mirror {
-                m.mirror_z();
-            }
-            if obj_type == 11 {
-                // Diagonal object: rotate 45° + quarter turns
-                m.rotate_y_90_ccw(part_ori & 3);
-                rotate_model_45(&mut m);
-            } else {
-                m.rotate_y_90_ccw(part_ori & 3);
-            }
-            m
-        };
-
-        // OSRS L-corner walls (`type == 2`) combine two perpendicular wall arms (`ori+4` and `(ori+1)&3`).
-        let mut md = if eff_type == 2 {
-            let first = build_part(orientation + 4);
-            let second = build_part((orientation + 1) & 3);
-            ModelData::merge(&[&first, &second])
-        } else {
-            build_part(orientation)
-        };
-        md.paint(
-            &def.recolor_from,
-            &def.recolor_to,
-            &def.retexture_from,
-            &def.retexture_to,
-            def.full_recolor,
-        );
-        if let Some(sgfx) = scene_gfx {
-            apply_seasonal_foliage_to_model(
-                &mut md.face_colors,
-                md.face_textures.as_deref(),
-                &def.name,
-                foliage_variant,
-                sgfx,
-            );
-        }
-        md.scale(def.scale_x, def.scale_height, def.scale_y);
-        md.translate(def.offset_x, def.offset_height, def.offset_y);
-
-        let mut lit = md.light(
-            def.ambient + 64,
-            def.contrast + 768,
-            -50,
-            -10,
-            -50,
+        build_scenery_model_with_assets(
+            self.assets,
             &self.palette,
-            |tid| self.texture_avg_hsl(tid),
-        );
-        // Pre-apply 117 HD atmospheric/directional lighting once into static scenery cache.
-        if let Some(light) = scene_gfx.and_then(|g| g.lighting.as_ref()) {
-            shade_lit_model_in_place(&mut lit, light);
-        }
-        Some(lit)
+            def,
+            obj_type,
+            orientation,
+            anim,
+            scene_gfx,
+            foliage_variant,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2434,6 +2776,195 @@ fn resting_actor_beats(cand: &ActorCandidate<'_>, best: &ActorCandidate<'_>) -> 
     cand.aid < best.aid
 }
 
+struct ChunkAccum {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    min_z: f32,
+    max_z: f32,
+    has_link_below: bool,
+    instances: Vec<StaticSceneryInstance>,
+}
+
+impl Default for ChunkAccum {
+    fn default() -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            min_y: f32::INFINITY,
+            max_y: f32::NEG_INFINITY,
+            min_z: f32::INFINITY,
+            max_z: f32::NEG_INFINITY,
+            has_link_below: false,
+            instances: Vec::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn footprint_is_flat(
+    terrain: &TerrainData,
+    min_tx: i32,
+    min_ty: i32,
+    max_tx: i32,
+    max_ty: i32,
+    logical_plane: i32,
+    under_bridge: bool,
+    center_ground: f32,
+) -> bool {
+    for tx in min_tx..=max_tx {
+        for ty in min_ty..=max_ty {
+            let phys = if under_bridge {
+                0
+            } else {
+                terrain.tile_plane(tx, ty, logical_plane)
+            };
+            for &(ox, oy) in &[(0, 0), (1, 0), (1, 1), (0, 1)] {
+                let h = terrain.physical_corner_height(tx + ox, ty + oy, phys);
+                if (h - center_ground).abs() > 1e-3 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn texture_avg_hsl_from(assets: &AssetStore, tex_id: i16) -> u16 {
+    if tex_id < 0 {
+        return 0;
+    }
+    assets
+        .texture(tex_id as u32)
+        .map(|t| t.average_hsl)
+        .unwrap_or(64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scenery_model_with_assets(
+    assets: &AssetStore,
+    palette: &[[u8; 3]],
+    def: &ObjectDef,
+    obj_type: i32,
+    orientation: i32,
+    anim: Option<SceneryAnim>,
+    scene_gfx: Option<&ResolvedSceneGraphics>,
+    foliage_variant: u32,
+) -> Option<LitModel> {
+    if def.object_models.is_empty() {
+        return None;
+    }
+    let eff_type = if obj_type == 11 {
+        10
+    } else if (5..=8).contains(&obj_type) {
+        4
+    } else {
+        obj_type
+    };
+    let selected_ids: Vec<u32> = if let Some(ref types) = def.object_types {
+        let matched: Vec<u32> = types
+            .iter()
+            .zip(def.object_models.iter())
+            .filter(|&(&ty, _)| ty as i32 == eff_type)
+            .map(|(_, &m)| m)
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        matched
+    } else {
+        def.object_models.clone()
+    };
+
+    let mut loaded: Vec<Arc<ModelData>> = Vec::with_capacity(selected_ids.len());
+    for mid in selected_ids {
+        if let Some(m) = assets.model(mid) {
+            loaded.push(m);
+        }
+    }
+    if loaded.is_empty() {
+        return None;
+    }
+    let refs: Vec<&ModelData> = loaded.iter().map(|m| m.as_ref()).collect();
+    let build_part = |part_ori: i32| -> ModelData {
+        let mut m = if refs.len() == 1 {
+            (*refs[0]).clone()
+        } else {
+            ModelData::merge(&refs)
+        };
+        // Apply animation in unrotated local model space BEFORE orientation/mirroring
+        // so both classic transforms and Maya skeletal bind poses match the model's vertices.
+        match anim {
+            Some(SceneryAnim::Classic(fid)) => {
+                if let Some(frame) = assets.frame(fid) {
+                    m.apply_frame(&frame);
+                }
+            }
+            Some(SceneryAnim::Maya(maya_id, frame)) => {
+                if let Some(maya) = assets.maya_anim(maya_id) {
+                    m.apply_maya_frame(&maya, frame);
+                }
+            }
+            None => {}
+        }
+        let mirror = def.rotated ^ (part_ori > 3);
+        if mirror {
+            m.mirror_z();
+        }
+        if obj_type == 11 {
+            // Diagonal object: rotate 45° + quarter turns
+            m.rotate_y_90_ccw(part_ori & 3);
+            rotate_model_45(&mut m);
+        } else {
+            m.rotate_y_90_ccw(part_ori & 3);
+        }
+        m
+    };
+
+    // OSRS L-corner walls (`type == 2`) combine two perpendicular wall arms (`ori+4` and `(ori+1)&3`).
+    let mut md = if eff_type == 2 {
+        let first = build_part(orientation + 4);
+        let second = build_part((orientation + 1) & 3);
+        ModelData::merge(&[&first, &second])
+    } else {
+        build_part(orientation)
+    };
+    md.paint(
+        &def.recolor_from,
+        &def.recolor_to,
+        &def.retexture_from,
+        &def.retexture_to,
+        def.full_recolor,
+    );
+    if let Some(sgfx) = scene_gfx {
+        apply_seasonal_foliage_to_model(
+            &mut md.face_colors,
+            md.face_textures.as_deref(),
+            &def.name,
+            foliage_variant,
+            sgfx,
+        );
+    }
+    md.scale(def.scale_x, def.scale_height, def.scale_y);
+    md.translate(def.offset_x, def.offset_height, def.offset_y);
+
+    let mut lit = md.light(
+        def.ambient + 64,
+        def.contrast + 768,
+        -50,
+        -10,
+        -50,
+        palette,
+        |tid| texture_avg_hsl_from(assets, tid),
+    );
+    // Pre-apply 117 HD atmospheric/directional lighting once into static scenery cache.
+    if let Some(light) = scene_gfx.and_then(|g| g.lighting.as_ref()) {
+        shade_lit_model_in_place(&mut lit, light);
+    }
+    Some(lit)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_lit_model(
     lit: &LitModel,
@@ -2450,6 +2981,8 @@ fn submit_lit_model(
     fog_start: f32,
     fog_end: f32,
     lighting: Option<&SceneLighting>,
+    vert_buf: &mut Vec<[f32; 3]>,
+    view_buf: &mut Vec<[f32; 3]>,
 ) {
     submit_lit_model_pitched(
         lit,
@@ -2467,6 +3000,8 @@ fn submit_lit_model(
         fog_start,
         fog_end,
         lighting,
+        vert_buf,
+        view_buf,
     );
 }
 
@@ -2542,6 +3077,8 @@ fn submit_lit_model_pitched(
     fog_start: f32,
     fog_end: f32,
     lighting: Option<&SceneLighting>,
+    vert_buf: &mut Vec<[f32; 3]>,
+    view_buf: &mut Vec<[f32; 3]>,
 ) {
     submit_lit_model_full(
         lit,
@@ -2552,6 +3089,8 @@ fn submit_lit_model_pitched(
         pitch_rad,
         0.0,
         None,
+        None,
+        true,
         cam,
         fb,
         transparent,
@@ -2561,6 +3100,8 @@ fn submit_lit_model_pitched(
         fog_start,
         fog_end,
         lighting,
+        vert_buf,
+        view_buf,
     );
 }
 
@@ -2574,6 +3115,8 @@ fn submit_lit_model_full(
     pitch_rad: f32,
     base_z_bias: f32,
     contour: Option<&ContourSpec<'_>>,
+    prebaked_world_y: Option<&[f32]>,
+    check_sphere: bool,
     cam: &Camera,
     fb: &mut FrameBuffer,
     transparent: &mut Vec<(f32, WorldTri)>,
@@ -2583,54 +3126,96 @@ fn submit_lit_model_full(
     fog_start: f32,
     fog_end: f32,
     lighting: Option<&SceneLighting>,
+    vert_buf: &mut Vec<[f32; 3]>,
+    view_buf: &mut Vec<[f32; 3]>,
 ) {
-    let ori = (orientation & 2047) as usize;
-    let (sin_o, cos_o) = if ori == 0 {
-        (0.0f32, 1.0f32)
-    } else {
-        let a = (ori as f32) * (std::f32::consts::TAU / 2048.0);
-        (a.sin(), a.cos())
-    };
-    let has_pitch = pitch_rad.abs() > 1e-4;
-    let (sin_p, cos_p) = if has_pitch {
-        (pitch_rad.sin(), pitch_rad.cos())
-    } else {
-        (0.0f32, 1.0f32)
-    };
-
-    let transform = |vi: usize| -> [f32; 3] {
-        let x = lit.vx[vi];
-        let mut y = lit.vy[vi];
-        let mut z = lit.vz[vi];
-        if has_pitch {
-            let ny = y * cos_p - z * sin_p;
-            let nz = y * sin_p + z * cos_p;
-            y = ny;
-            z = nz;
+    let vc = lit.vx.len();
+    if vc == 0 || lit.faces.is_empty() {
+        return;
+    }
+    let far_z = fog_end + 400.0;
+    if check_sphere {
+        let extra = if contour.is_some() { 256.0 } else { 0.0 };
+        if !cam.sphere_visible(wx, wy, wz, lit.radius + extra, far_z) {
+            return;
         }
-        let (rx, rz) = if ori == 0 {
-            (x, z)
+    }
+
+    let ori = (orientation & 2047) as usize;
+    let has_pitch = pitch_rad.abs() > 1e-4;
+
+    // Transform every vertex ONCE into world & view space instead of 3x per face.
+    vert_buf.clear();
+    view_buf.clear();
+    vert_buf.reserve(vc);
+    view_buf.reserve(vc);
+
+    if ori == 0 && !has_pitch {
+        if let Some(wy_arr) = prebaked_world_y {
+            for (vi, &wy_v) in wy_arr.iter().enumerate().take(vc) {
+                let w = [lit.vx[vi] + wx, wy_v, lit.vz[vi] + wz];
+                vert_buf.push(w);
+                view_buf.push(cam.world_to_view(w));
+            }
+        } else if let Some(cs) = contour {
+            for vi in 0..vc {
+                let x = lit.vx[vi];
+                let y = lit.vy[vi];
+                let z = lit.vz[vi];
+                let w = [x + wx, cs.vertex_world_y(x, y, z), z + wz];
+                vert_buf.push(w);
+                view_buf.push(cam.world_to_view(w));
+            }
         } else {
-            (x * cos_o + z * sin_o, z * cos_o - x * sin_o)
-        };
-        let world_y = if let Some(cs) = contour {
-            cs.vertex_world_y(rx, y, rz)
+            for vi in 0..vc {
+                let w = [lit.vx[vi] + wx, lit.vy[vi] + wy, lit.vz[vi] + wz];
+                vert_buf.push(w);
+                view_buf.push(cam.world_to_view(w));
+            }
+        }
+    } else {
+        let (sin_o, cos_o) = if ori == 0 {
+            (0.0f32, 1.0f32)
         } else {
-            y + wy
+            let a = (ori as f32) * (std::f32::consts::TAU / 2048.0);
+            (a.sin(), a.cos())
         };
-        [rx + wx, world_y, rz + wz]
-    };
+        let (sin_p, cos_p) = if has_pitch {
+            (pitch_rad.sin(), pitch_rad.cos())
+        } else {
+            (0.0f32, 1.0f32)
+        };
+        for vi in 0..vc {
+            let x = lit.vx[vi];
+            let mut y = lit.vy[vi];
+            let mut z = lit.vz[vi];
+            if has_pitch {
+                let ny = y * cos_p - z * sin_p;
+                let nz = y * sin_p + z * cos_p;
+                y = ny;
+                z = nz;
+            }
+            let (rx, rz) = if ori == 0 {
+                (x, z)
+            } else {
+                (x * cos_o + z * sin_o, z * cos_o - x * sin_o)
+            };
+            let world_y = if let Some(cs) = contour {
+                cs.vertex_world_y(rx, y, rz)
+            } else {
+                y + wy
+            };
+            let w = [rx + wx, world_y, rz + wz];
+            vert_buf.push(w);
+            view_buf.push(cam.world_to_view(w));
+        }
+    }
 
     // Match OSRS / `3d-recorder` `ReplayFaceOrder`: when a model mixes face priorities
     // (e.g. skillcape emblem over cloth, armor trim over torso), draw lowest priority first
     // and apply a subtle per-priority depth bias so emblems never z-fight their backing mesh.
-    let (mut min_prio, mut max_prio) = (11u8, 0u8);
-    for f in &lit.faces {
-        if f.alpha < 255 {
-            min_prio = min_prio.min(f.priority);
-            max_prio = max_prio.max(f.priority);
-        }
-    }
+    let min_prio = lit.min_priority;
+    let max_prio = lit.max_priority;
     let layered = max_prio > min_prio;
     let prio_start = if layered { min_prio } else { 0 };
     let prio_end = if layered { max_prio } else { 0 };
@@ -2660,9 +3245,18 @@ fn submit_lit_model_full(
             if alpha == 255 || (layered && priority != pass_prio) {
                 continue;
             }
-            let v0 = transform(i1);
-            let v1 = transform(i2);
-            let v2 = transform(i3);
+            let p0 = view_buf[i1];
+            let p1 = view_buf[i2];
+            let p2 = view_buf[i3];
+            if p0[2] < 48.0 && p1[2] < 48.0 && p2[2] < 48.0 {
+                continue;
+            }
+            if p0[2] > far_z && p1[2] > far_z && p2[2] > far_z {
+                continue;
+            }
+            let v0 = vert_buf[i1];
+            let v1 = vert_buf[i2];
+            let v2 = vert_buf[i3];
             let (sc0, sc1, sc2) = if let Some(light) = lighting {
                 let n = tri_world_normal(v0, v1, v2);
                 if tex_id >= 0 {
@@ -2681,19 +3275,6 @@ fn submit_lit_model_full(
             } else {
                 (c1, c2, c3)
             };
-            let tri = WorldTri {
-                v0,
-                v1,
-                v2,
-                c0: sc0,
-                c1: sc1,
-                c2: sc2,
-                alpha,
-                tex_id,
-                uv0: uv1,
-                uv1: uv2,
-                uv2: uv3,
-            };
             if alpha == 0 {
                 let tex = if tex_id >= 0 {
                     if let Some(entry) = frame_textures.get(&tex_id) {
@@ -2710,8 +3291,38 @@ fn submit_lit_model_full(
                     None
                 };
                 let tex_ref = tex.as_ref().map(|(tp, du, dv)| (tp.as_ref(), *du, *dv));
-                fb.draw_world_tri_tex_biased(cam, &tri, tex_ref, false, z_bias, fog_start, fog_end);
+                fb.draw_view_tri_tex_biased(
+                    cam,
+                    p0,
+                    p1,
+                    p2,
+                    [v0[1], v1[1], v2[1]],
+                    sc0,
+                    sc1,
+                    sc2,
+                    uv1,
+                    uv2,
+                    uv3,
+                    tex_ref,
+                    false,
+                    z_bias,
+                    fog_start,
+                    fog_end,
+                );
             } else {
+                let tri = WorldTri {
+                    v0,
+                    v1,
+                    v2,
+                    c0: sc0,
+                    c1: sc1,
+                    c2: sc2,
+                    alpha,
+                    tex_id,
+                    uv0: uv1,
+                    uv1: uv2,
+                    uv2: uv3,
+                };
                 let cx = (v0[0] + v1[0] + v2[0]) * (1.0 / 3.0) - cam.x;
                 let cy = (v0[1] + v1[1] + v2[1]) * (1.0 / 3.0) - cam.y;
                 let cz = (v0[2] + v1[2] + v2[2]) * (1.0 / 3.0) - cam.z;
@@ -2825,8 +3436,13 @@ fn build_terrain_mesh(
     palette: &[[u8; 3]],
     assets: &AssetStore,
     scene_gfx: &ResolvedSceneGraphics,
-) -> [Vec<WorldTri>; 4] {
-    let mut by_plane: [Vec<WorldTri>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+) -> [Vec<TerrainChunk>; 4] {
+    let mut by_plane: [BTreeMap<(i32, i32), Vec<WorldTri>>; 4] = [
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    ];
 
     // Sort deterministically by `(phys_plane, wx, wy)` so physical plane 0 water underneath
     // a bridge is always emitted before the physical plane 1 bridge deck above it.
@@ -2847,7 +3463,8 @@ fn build_terrain_mesh(
             phys_plane
         };
         let p_idx = logical_plane.clamp(0, 3) as usize;
-        let tris = &mut by_plane[p_idx];
+        let chunk_key = (wx.div_euclid(8), wy.div_euclid(8));
+        let tris = by_plane[p_idx].entry(chunk_key).or_default();
         let mut h_sw = terrain.physical_corner_height(wx, wy, phys_plane);
         let mut h_se = terrain.physical_corner_height(wx + 1, wy, phys_plane);
         let mut h_ne = terrain.physical_corner_height(wx + 1, wy + 1, phys_plane);
@@ -2886,7 +3503,43 @@ fn build_terrain_mesh(
         );
     }
 
-    by_plane
+    std::array::from_fn(|p_idx| {
+        std::mem::take(&mut by_plane[p_idx])
+            .into_values()
+            .filter(|tris| !tris.is_empty())
+            .map(|tris| {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                let mut min_z = f32::INFINITY;
+                let mut max_z = f32::NEG_INFINITY;
+                for t in &tris {
+                    for v in [t.v0, t.v1, t.v2] {
+                        min_x = min_x.min(v[0]);
+                        max_x = max_x.max(v[0]);
+                        min_y = min_y.min(v[1]);
+                        max_y = max_y.max(v[1]);
+                        min_z = min_z.min(v[2]);
+                        max_z = max_z.max(v[2]);
+                    }
+                }
+                let cx = 0.5 * (min_x + max_x);
+                let cy = 0.5 * (min_y + max_y);
+                let cz = 0.5 * (min_z + max_z);
+                let dx = max_x - cx;
+                let dy = max_y - cy;
+                let dz = max_z - cz;
+                TerrainChunk {
+                    cx,
+                    cy,
+                    cz,
+                    radius: (dx * dx + dy * dy + dz * dz).sqrt(),
+                    tris,
+                }
+            })
+            .collect()
+    })
 }
 
 fn build_boat_floor_tris(

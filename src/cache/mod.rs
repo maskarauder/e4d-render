@@ -113,11 +113,21 @@ impl AssetStore {
             (9, 0),  // textures
         ];
         self.raw.prefetch_groups(&to_fetch);
-        // Trigger unpack of config groups into memory
-        for grp in [3, 6, 9, 10, 12, 13, 32] {
-            let _ = self.raw.get_group_files(2, grp);
-        }
-        let _ = self.raw.get_group_files(9, 0);
+        // Trigger parallel unpack of config groups into memory
+        use rayon::prelude::*;
+        let groups: [(u8, u32); 8] = [
+            (2, 3),
+            (2, 6),
+            (2, 9),
+            (2, 10),
+            (2, 12),
+            (2, 13),
+            (2, 32),
+            (9, 0),
+        ];
+        groups.par_iter().for_each(|&(idx, grp)| {
+            let _ = self.raw.get_group_files(idx, grp);
+        });
         Ok(())
     }
 
@@ -469,20 +479,18 @@ impl AssetStore {
         if let Some(v) = self.map_flags.lock().unwrap().get(&region_id) {
             return v.clone();
         }
-        let raw_bytes = self
-            .raw
-            .get_file(5, region_id, 0)
-            .ok()
-            .flatten()
-            .or_else(|| {
+        let raw_bytes = self.raw.get_reference_table(5).ok().and_then(|table| {
+            if table.groups.contains_key(&region_id) {
+                self.raw.get_file(5, region_id, 0).ok().flatten()
+            } else {
                 // Fallback for pre-rev229 named Index 5 caches (`m{rx}_{ry}`).
                 let rx = region_id >> 8;
                 let ry = region_id & 0xFF;
-                let table = self.raw.get_reference_table(5).ok()?;
                 let hash = crate::cache::js5::js5_name_hash(&format!("m{}_{}", rx, ry));
                 let gid = *table.names.get(&hash)?;
                 self.raw.get_group_decompressed(5, gid).ok()
-            });
+            }
+        });
         let decoded = raw_bytes
             .as_deref()
             .and_then(decode_map_terrain_flags)

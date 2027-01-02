@@ -628,6 +628,7 @@ fn main() -> Result<()> {
                 cache_id_override: cache_id,
                 dump_frame_png,
                 deadline: None,
+                render_timeout: None,
                 low_priority: false,
                 graphics,
             };

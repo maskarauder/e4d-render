@@ -171,6 +171,92 @@ impl Rect {
 
 type ItemIconCache = Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>;
 
+/// Compact pre-baked minimap tile-color grid for a single `(scene, logical_plane)`.
+/// Eliminates ~35,000 HashMap lookups per frame during `draw_minimap_circle`.
+struct MinimapPlaneGrid {
+    min_x: i32,
+    min_y: i32,
+    width: usize,
+    height: usize,
+    colors: Vec<[u8; 3]>,
+}
+
+impl MinimapPlaneGrid {
+    #[inline]
+    fn get(&self, tx: i32, ty: i32) -> [u8; 3] {
+        let ox = tx - self.min_x;
+        let oy = ty - self.min_y;
+        if ox >= 0 && oy >= 0 && (ox as usize) < self.width && (oy as usize) < self.height {
+            self.colors[(oy as usize) * self.width + (ox as usize)]
+        } else {
+            [18, 16, 18]
+        }
+    }
+}
+
+fn build_minimap_grids(rec: &Recording, palette: &[[u8; 3]]) -> Vec<Option<[MinimapPlaneGrid; 4]>> {
+    rec.scenes
+        .iter()
+        .map(|scene| {
+            if scene.terrain.tiles.is_empty() {
+                return None;
+            }
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            for &(tx, ty, _) in scene.terrain.tiles.keys() {
+                min_x = min_x.min(tx);
+                max_x = max_x.max(tx);
+                min_y = min_y.min(ty);
+                max_y = max_y.max(ty);
+            }
+            let width = (max_x as i64 - min_x as i64 + 1) as usize;
+            let height = (max_y as i64 - min_y as i64 + 1) as usize;
+            if width == 0 || height == 0 || width > 512 || height > 512 {
+                return None;
+            }
+            let grids: [MinimapPlaneGrid; 4] = std::array::from_fn(|p| {
+                let pplane = p as i32;
+                let mut colors = vec![[18, 16, 18]; width * height];
+                for oy in 0..height {
+                    let ty = min_y + oy as i32;
+                    let row = oy * width;
+                    for ox in 0..width {
+                        let tx = min_x + ox as i32;
+                        let phys = scene.terrain.tile_plane(tx, ty, pplane);
+                        let tile = scene
+                            .terrain
+                            .tiles
+                            .get(&(tx, ty, phys))
+                            .or_else(|| scene.terrain.tiles.get(&(tx, ty, pplane)));
+                        let col = match tile {
+                            Some(TileEntry::Paint { sw, .. }) if *sw != 12345678 => {
+                                palette[(*sw as usize) & 0xFFFF]
+                            }
+                            Some(TileEntry::Shaped { faces, .. }) => faces
+                                .first()
+                                .filter(|f| f.0 != 12345678)
+                                .map(|f| palette[(f.0 as usize) & 0xFFFF])
+                                .unwrap_or([22, 20, 22]),
+                            _ => [18, 16, 18],
+                        };
+                        colors[row + ox] = col;
+                    }
+                }
+                MinimapPlaneGrid {
+                    min_x,
+                    min_y,
+                    width,
+                    height,
+                    colors,
+                }
+            });
+            Some(grids)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct CompKeyframe {
     t: f64,
@@ -202,11 +288,13 @@ pub struct HudRenderer {
     comp_tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
     /// Dynamic child indices `d` ever observed under Group 122 container `k` (for entry-glide lookup).
     xp_dynamic_children: HashMap<u32, Vec<u32>>,
+    /// Pre-baked per-scene minimap tile colors (`[scene_idx][logical_plane]`).
+    minimap_grids: Vec<Option<[MinimapPlaneGrid; 4]>>,
     item_icons: ItemIconCache,
 }
 
 impl HudRenderer {
-    pub fn build(rec: &Recording) -> Self {
+    pub fn build(rec: &Recording, palette: &[[u8; 3]]) -> Self {
         let mut snapshots: Vec<(f64, HudState)> = Vec::new();
         let mut comp_tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>> = HashMap::new();
         let mut xp_dynamic_children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -215,9 +303,12 @@ impl HudRenderer {
                 snapshots,
                 comp_tracks,
                 xp_dynamic_children,
+                minimap_grids: Vec::new(),
                 item_icons: Mutex::new(HashMap::new()),
             };
         }
+
+        let minimap_grids = build_minimap_grids(rec, palette);
 
         let mut cur = HudState::default();
         let mut i = 0usize;
@@ -254,6 +345,7 @@ impl HudRenderer {
             snapshots,
             comp_tracks,
             xp_dynamic_children,
+            minimap_grids,
             item_icons: Mutex::new(HashMap::new()),
         }
     }
@@ -263,6 +355,7 @@ impl HudRenderer {
             snapshots: Vec::new(),
             comp_tracks: HashMap::new(),
             xp_dynamic_children: HashMap::new(),
+            minimap_grids: Vec::new(),
             item_icons: Mutex::new(HashMap::new()),
         }
     }
@@ -409,6 +502,7 @@ impl HudRenderer {
             state,
             comp_tracks: &self.comp_tracks,
             xp_dynamic_children: &self.xp_dynamic_children,
+            minimap_grids: &self.minimap_grids,
             mounted: &mounted,
             scale,
             item_icons: &self.item_icons,
@@ -475,6 +569,7 @@ struct DrawCtx<'a> {
     state: &'a HudState,
     comp_tracks: &'a HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
     xp_dynamic_children: &'a HashMap<u32, Vec<u32>>,
+    minimap_grids: &'a [Option<[MinimapPlaneGrid; 4]>],
     mounted: &'a HashMap<(u32, u32), Vec<u32>>,
     scale: f32,
     item_icons: &'a ItemIconCache,
@@ -937,6 +1032,7 @@ fn draw_resolved_comp(
                         ctx.fb,
                         ctx.rec,
                         ctx.palette,
+                        ctx.minimap_grids,
                         ctx.actor_positions,
                         ctx.cam_yaw_2048,
                         ctx.t,
@@ -1046,13 +1142,15 @@ fn draw_minimap_circle(
     fb: &mut FrameBuffer,
     rec: &Recording,
     palette: &[[u8; 3]],
+    minimap_grids: &[Option<[MinimapPlaneGrid; 4]>],
     actor_positions: &HashMap<&str, [f32; 3]>,
     cam_yaw_2048: f32,
     t: f64,
     rect: Rect,
     clip: Rect,
 ) {
-    let scene = rec.scene_at(t);
+    let scene_idx = rec.scene_index_at(t);
+    let scene = &rec.scenes[scene_idx];
     let cx = rect.x as f32 + rect.w as f32 * 0.5;
     let cy = rect.y as f32 + rect.h as f32 * 0.5;
     let radius = (rect.w.min(rect.h) as f32 * 0.5 - 2.0).max(8.0);
@@ -1073,47 +1171,87 @@ fn draw_minimap_circle(
     let cos_y = yaw_rad.cos();
     let sin_y = yaw_rad.sin();
     let px_per_tile = (radius / 18.0).clamp(2.5, 4.5);
+    let inv_px_per_tile = 1.0 / px_per_tile;
+    let step_x_dx = cos_y * inv_px_per_tile;
+    let step_x_dy = sin_y * inv_px_per_tile;
 
     let x0 = (rect.x).max(clip.x).max(0);
     let y0 = (rect.y).max(clip.y).max(0);
     let x1 = (rect.x + rect.w).min(clip.x + clip.w).min(fb.width as i32);
     let y1 = (rect.y + rect.h).min(clip.y + clip.h).min(fb.height as i32);
 
-    for sy in y0..y1 {
-        let dy = sy as f32 - cy;
-        let row = (sy as usize) * fb.width;
-        for sx in x0..x1 {
-            let dx = sx as f32 - cx;
-            if dx * dx + dy * dy > r2 {
+    let fast_grid = minimap_grids
+        .get(scene_idx)
+        .and_then(|opt| opt.as_ref())
+        .map(|planes| &planes[pplane.clamp(0, 3) as usize]);
+
+    if let Some(grid) = fast_grid {
+        for sy in y0..y1 {
+            let dy = sy as f32 - cy;
+            let dy2 = dy * dy;
+            if dy2 > r2 {
                 continue;
             }
-            // Map screen (dx, dy) into rotated world tile offset around player
-            let local_x = (dx * cos_y + dy * sin_y) / px_per_tile;
-            let local_y = (-dx * sin_y + dy * cos_y) / px_per_tile;
-            let tx = (px + local_x).floor() as i32;
-            let ty = (py - local_y).floor() as i32;
-
-            let phys = scene.terrain.tile_plane(tx, ty, pplane);
-            let tile = scene
-                .terrain
-                .tiles
-                .get(&(tx, ty, phys))
-                .or_else(|| scene.terrain.tiles.get(&(tx, ty, pplane)));
-            let col = match tile {
-                Some(TileEntry::Paint { sw, .. }) if *sw != 12345678 => {
-                    palette[(*sw as usize) & 0xFFFF]
+            let row = (sy as usize) * fb.width;
+            let base_lx = dy * step_x_dy;
+            let base_ly = dy * step_x_dx;
+            for sx in x0..x1 {
+                let dx = sx as f32 - cx;
+                if dx * dx + dy2 > r2 {
+                    continue;
                 }
-                Some(TileEntry::Shaped { faces, .. }) => faces
-                    .first()
-                    .filter(|f| f.0 != 12345678)
-                    .map(|f| palette[(f.0 as usize) & 0xFFFF])
-                    .unwrap_or([22, 20, 22]),
-                _ => [18, 16, 18],
-            };
-            let p = (row + sx as usize) * 3;
-            fb.rgb[p] = col[0];
-            fb.rgb[p + 1] = col[1];
-            fb.rgb[p + 2] = col[2];
+                let local_x = dx * step_x_dx + base_lx;
+                let local_y = -dx * step_x_dy + base_ly;
+                let tx = (px + local_x).floor() as i32;
+                let ty = (py - local_y).floor() as i32;
+                let col = grid.get(tx, ty);
+                let p = (row + sx as usize) * 3;
+                fb.rgb[p] = col[0];
+                fb.rgb[p + 1] = col[1];
+                fb.rgb[p + 2] = col[2];
+            }
+        }
+    } else {
+        for sy in y0..y1 {
+            let dy = sy as f32 - cy;
+            let dy2 = dy * dy;
+            if dy2 > r2 {
+                continue;
+            }
+            let row = (sy as usize) * fb.width;
+            for sx in x0..x1 {
+                let dx = sx as f32 - cx;
+                if dx * dx + dy2 > r2 {
+                    continue;
+                }
+                // Map screen (dx, dy) into rotated world tile offset around player
+                let local_x = (dx * cos_y + dy * sin_y) * inv_px_per_tile;
+                let local_y = (-dx * sin_y + dy * cos_y) * inv_px_per_tile;
+                let tx = (px + local_x).floor() as i32;
+                let ty = (py - local_y).floor() as i32;
+
+                let phys = scene.terrain.tile_plane(tx, ty, pplane);
+                let tile = scene
+                    .terrain
+                    .tiles
+                    .get(&(tx, ty, phys))
+                    .or_else(|| scene.terrain.tiles.get(&(tx, ty, pplane)));
+                let col = match tile {
+                    Some(TileEntry::Paint { sw, .. }) if *sw != 12345678 => {
+                        palette[(*sw as usize) & 0xFFFF]
+                    }
+                    Some(TileEntry::Shaped { faces, .. }) => faces
+                        .first()
+                        .filter(|f| f.0 != 12345678)
+                        .map(|f| palette[(f.0 as usize) & 0xFFFF])
+                        .unwrap_or([22, 20, 22]),
+                    _ => [18, 16, 18],
+                };
+                let p = (row + sx as usize) * 3;
+                fb.rgb[p] = col[0];
+                fb.rgb[p + 1] = col[1];
+                fb.rgb[p + 2] = col[2];
+            }
         }
     }
 
