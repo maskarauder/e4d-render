@@ -473,7 +473,10 @@ impl AssetStore {
         }
         let glyphs = self.sprites(font_id)?;
         let metrics = self.raw.get_group_decompressed(13, font_id).ok();
-        let font = Arc::new(OsrsFont::from_parts((*glyphs).clone(), metrics.as_deref()));
+        let font = Arc::new(OsrsFont::from_parts(
+            (*glyphs).clone(),
+            metrics.as_deref().map(|v| v.as_slice()),
+        ));
         self.fonts
             .lock()
             .unwrap()
@@ -569,7 +572,7 @@ impl AssetStore {
             .ok()
             .flatten()
             .or_else(|| self.raw.get_file(22, group, 0).ok().flatten())
-            .or_else(|| self.raw.get_group_decompressed(22, group).ok())
+            .or_else(|| self.raw.get_group_decompressed(22, group).ok().map(|b| (*b).clone()))
             .or_else(|| self.raw.get_file(0, group, file).ok().flatten())
             .or_else(|| self.raw.get_file(0, group, 0).ok().flatten());
         let decoded = bytes
@@ -652,7 +655,7 @@ impl AssetStore {
                 let ry = region_id & 0xFF;
                 let hash = crate::cache::js5::js5_name_hash(&format!("m{}_{}", rx, ry));
                 let gid = *table.names.get(&hash)?;
-                self.raw.get_group_decompressed(5, gid).ok()
+                self.raw.get_group_decompressed(5, gid).ok().map(|b| (*b).clone())
             }
         });
         let decoded = raw_bytes

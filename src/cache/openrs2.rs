@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cache::js5::{decompress_js5_container, unpack_group_files, ReferenceTable};
@@ -16,7 +16,8 @@ const MAX_OPENRS2_GROUP_BYTES: u64 = 64 * 1024 * 1024;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-type ArchiveGroupMap = HashMap<(u8, u32), HashMap<u32, Vec<u8>>>;
+type ArchiveGroupMap = HashMap<(u8, u32), Arc<HashMap<u32, Vec<u8>>>>;
+type RawGroupMap = HashMap<(u8, u32), Arc<Vec<u8>>>;
 
 fn read_bounded(reader: impl Read, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -72,11 +73,11 @@ pub struct OpenRs2Cache {
     revision: i32,
     disk_dir: PathBuf,
     agent: ureq::Agent,
-    ref_tables: Mutex<HashMap<u8, ReferenceTable>>,
-    /// index -> group -> file_id -> decompressed bytes
+    ref_tables: Mutex<HashMap<u8, Arc<ReferenceTable>>>,
+    /// index -> group -> file_id -> decompressed bytes (Arc-shared to avoid cloning 55k-entry config tables)
     archive_files: Mutex<ArchiveGroupMap>,
     /// index -> group -> raw decompressed group payload (for single-file groups like Index 7 models)
-    raw_groups: Mutex<HashMap<(u8, u32), Vec<u8>>>,
+    raw_groups: Mutex<RawGroupMap>,
     fetched_bytes: Mutex<u64>,
     fetched_count: Mutex<u64>,
 }
@@ -295,18 +296,20 @@ impl OpenRs2Cache {
         Ok(buf)
     }
 
-    /// Fetch and decompress a single JS5 group payload.
-    pub fn get_group_decompressed(&self, index: u8, group: u32) -> Result<Vec<u8>> {
+    /// Fetch and decompress a single JS5 group payload (Arc-shared zero-copy memoization).
+    pub fn get_group_decompressed(&self, index: u8, group: u32) -> Result<Arc<Vec<u8>>> {
         if let Some(cached) = self.raw_groups.lock().unwrap().get(&(index, group)) {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
         let raw = self.fetch_raw_dat(index, group)?;
-        let dec = decompress_js5_container(&raw)
-            .with_context(|| format!("decompressing index {} group {}", index, group))?;
+        let dec = Arc::new(
+            decompress_js5_container(&raw)
+                .with_context(|| format!("decompressing index {} group {}", index, group))?,
+        );
         self.raw_groups
             .lock()
             .unwrap()
-            .insert((index, group), dec.clone());
+            .insert((index, group), Arc::clone(&dec));
         Ok(dec)
     }
 
@@ -338,24 +341,30 @@ impl OpenRs2Cache {
         }
     }
 
-    /// Load Index 255 reference table for `index`.
-    pub fn get_reference_table(&self, index: u8) -> Result<ReferenceTable> {
+    /// Load Index 255 reference table for `index` (Arc-shared zero-copy memoization).
+    pub fn get_reference_table(&self, index: u8) -> Result<Arc<ReferenceTable>> {
         if let Some(t) = self.ref_tables.lock().unwrap().get(&index) {
-            return Ok(t.clone());
+            return Ok(Arc::clone(t));
         }
         let raw = self.fetch_raw_dat(255, index as u32)?;
         let dec = decompress_js5_container(&raw)
             .with_context(|| format!("decompressing reference table for index {}", index))?;
-        let table = ReferenceTable::parse(&dec)
-            .with_context(|| format!("parsing reference table for index {}", index))?;
-        self.ref_tables.lock().unwrap().insert(index, table.clone());
+        let table = Arc::new(
+            ReferenceTable::parse(&dec)
+                .with_context(|| format!("parsing reference table for index {}", index))?,
+        );
+        self.ref_tables
+            .lock()
+            .unwrap()
+            .insert(index, Arc::clone(&table));
         Ok(table)
     }
 
-    /// Unpack all files inside a multi-file group (e.g., Index 2 configs or Index 0 animation frame groups).
-    pub fn get_group_files(&self, index: u8, group: u32) -> Result<HashMap<u32, Vec<u8>>> {
+    /// Unpack all files inside a multi-file group (e.g., Index 2 configs or Index 0 animation frame groups),
+    /// returning an `Arc` handle so lookups never deep-clone 55,000-entry OSRS config tables.
+    pub fn get_group_files(&self, index: u8, group: u32) -> Result<Arc<HashMap<u32, Vec<u8>>>> {
         if let Some(files) = self.archive_files.lock().unwrap().get(&(index, group)) {
-            return Ok(files.clone());
+            return Ok(Arc::clone(files));
         }
         let table = self.get_reference_table(index)?;
         let meta = table
@@ -363,12 +372,14 @@ impl OpenRs2Cache {
             .get(&group)
             .ok_or_else(|| anyhow!("group {} not found in index {} reference table", group, index))?;
         let dec = self.get_group_decompressed(index, group)?;
-        let files = unpack_group_files(&dec, &meta.file_ids)
-            .with_context(|| format!("unpacking files in index {} group {}", index, group))?;
+        let files = Arc::new(
+            unpack_group_files(&dec, &meta.file_ids)
+                .with_context(|| format!("unpacking files in index {} group {}", index, group))?,
+        );
         self.archive_files
             .lock()
             .unwrap()
-            .insert((index, group), files.clone());
+            .insert((index, group), Arc::clone(&files));
         Ok(files)
     }
 

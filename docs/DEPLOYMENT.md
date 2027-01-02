@@ -117,7 +117,7 @@ Stateless HTTP Ingress Replicas  ──►  202 Accepted (<20ms)
 ```
 
 ### Key Scaling Levers
-1. **Throughput per CPU core:** Each `960×540` @ 30 fps clip renders at ~24 fps on 1 thread (~41 fps on 2 threads, ~115+ fps on 8 cores). A single 8-vCPU dedicated worker renders **~4–6 full 15s clips/minute** (~6,000–8,500 clips/day) with zero GPU cost.
+1. **Throughput & memory per worker:** With mipmaps, 3D FXAA, 4×4 OSRS minimap, and `CRF 20` enabled, a `960×540` @ 30 fps clip renders at ~16–27 fps on 2 threads (~30 fps on 4 threads in 117 HD; ~26+ fps on 2 threads in Vanilla) using ~115–180 MB peak RAM (~50 MB idle after cache trim) and 0% GPU. A dedicated 8-vCPU worker renders **~3–5 full 15s clips/minute** (~4,500–7,000 clips/day).
 2. **Resolution presets & overrides:** Supports `fixed-raw` (`512×334`), `fixed` (`768×504`), `540p` (`960×540`, default), and `720p` (`1280×720`) via route config, `?res=` query params, or `payload_json.e4d_render` (strictly clamped server-side).
 3. **Wednesday OSRS updates:** `OpenRs2Cache` automatically refreshes `openrs2-caches.json` when a new `cache_revision` appears and `RevisionCachePool` retains the 2 most-recent revisions in RAM while bounding disk usage (`cache_max_bytes`). At high scale, point `OPENRS2_BASE` at an internal Embertide read-through cache mirror so workers never hit `archive.openrs2.org` directly.
 4. **Multi-tenant Auth evolution:**

@@ -92,7 +92,7 @@ It then prints your local Dink webhook URL (also saved in `dink-url.txt` next to
 http://127.0.0.1:8092/v1/dink/<your-route-token>
 ```
 
-> **Tip:** Once running in the background after a reboot, double-clicking `e4d-render.exe` again won't error — it detects the active background instance and shows your Dink URL, log file path, and autostart status.
+> **Tip:** Once running in the background after a reboot, double-clicking `e4d-render.exe` again won't error — it detects the active background instance and shows your Dink URL, log file path, and autostart status. If port `8092` is already in use or blocked by a Windows Hyper-V / WSL2 / Docker port reservation (`os error 10013`), `quickstart` automatically picks a free port (such as `18092` or an OS-assigned port), saves it to `config.json` and `dink-url.txt`, and prints the working URL to paste into Dink.
 
 ### 4. Configure RuneLite
 
@@ -129,9 +129,9 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
   - On startup/restart, `e4d-render` checks GitHub Releases for a newer stable release, verifies the archive's SHA-256 against `SHA256SUMS.txt`, and on Windows strictly verifies the Authenticode signature (`WinVerifyTrust` + publisher pin) before atomically replacing and relaunching itself.
   - Opt out anytime with `--no-autoupdate` (or `"auto_update": false` in `config.json`), or trigger/check manually with `e4d-render update` / `e4d-render update --check`.
 - **Desktop Safety Mode (on by default):**
-  - Low OS process priority (`BELOW_NORMAL_PRIORITY_CLASS` + hidden FFmpeg console on Windows; `nice +15` on macOS/Linux), `2` CPU render threads, and **0% GPU usage** so RuneLite stays smooth.
-  - Post-job heavy RAM cache trimming (~80 MiB idle RAM) and automatic 1 GiB disk cache pruning.
-  - Bounded job queue with automatic PNG screenshot fallback if a render ever fails or times out.
+  - Low OS process priority (`BELOW_NORMAL_PRIORITY_CLASS` + hidden FFmpeg console on Windows; `nice +15` on macOS/Linux), `2` CPU render threads (~16–27 fps / ~9–33 s for typical 5–30 s clips), and **0% GPU usage** so RuneLite stays smooth.
+  - Post-job heavy RAM cache trimming (~50 MiB steady idle RAM, ~115–180 MiB peak RAM during renders) and automatic 1 GiB disk cache pruning.
+  - Bounded job queue with automatic PNG screenshot fallback if a render ever fails or times out, plus automatic loopback port fallback if port `8092` is busy or reserved by Windows Hyper-V / WSL2 / Docker.
 - **Full `.e4d` format support (`src/e4d.rs`):** Reads both raw binary `E4D v1` containers (`binary-v1` motion) and gzipped NDJSON (`mccr/0.1`, `e4d.spatial/1`, `e4d.osrs/7`) with strict decompression limits. Supports multi-scene transitions (`mccr.scene`), flat bridges and under-bridge scenery, Sailing boats (`osrs.boat` decks, hulls, facilities, `osrs.motion.boats`, and `scope: "gone"` lifetimes), other players, dynamic NPC variants, ground items, floor/actor spotanims, and pitched parabolic projectiles.
 - **Optional RuneLite GPU / 117 HD visual mode (`src/graphics.rs`):**
   - Reads your active RuneLite profile (`~/.runelite/profiles2/`) on demand when opted in (`--use-graphics-settings` or `"graphics": { "enabled": true }` in `config.json`).
@@ -139,20 +139,23 @@ Append optional query parameters to any Dink webhook URL to customize behavior p
 - **Authentic OSRS 3D rendering (`src/cache/`, `src/scene.rs`, `src/raster.rs`):**
   - On-demand [OpenRS2 Archive](https://archive.openrs2.org/) client that resolves each clip's `cache_revision` automatically (including after Wednesday OSRS updates).
   - Mirrors your in-game OSRS roof setting (`preferences.dat` `roofsHidden`) and RuneLite `Roof Removal` plugin settings using OSRS Index 5 map flags (`TILE_FLAG_ROOF` / `TILE_FLAG_LINK_BELOW`; override anytime via `--roofs auto|hide|selective|show`).
-  - Full terrain contouring (`contoured_ground`), floor-decoration depth biasing, deterministic bridge layering, L-corner walls, classic vertex/bone & face-alpha animations, Maya skeletal animations (`Animaya`), model face-priority z-biasing, and Index 9 perspective-correct UV textures with scrolling lava/rivers/currents.
+  - Full terrain contouring (`contoured_ground`), smooth per-vertex terrain & model normals, camera frustum culling with 8×8 spatial chunking, floor-decoration depth biasing, deterministic bridge layering, L-corner walls, classic vertex/bone & face-alpha animations, Maya skeletal animations (`Animaya`), model face-priority z-biasing, pre-filtered mipmapped bilinear Index 9 UV textures (with scrolling lava/rivers/currents), and a **3D-only FXAA pass** that smooths polygon edges while keeping HUD text and icons pixel-crisp.
 - **Live OSRS HUD & Audio (`src/hud.rs`, `src/audio.rs`):**
-  - Authentic OpenRS2 prayer/PK headicons, `multihitsplats`, bitmap fonts, 3D inventory item icon projection, and edge-anchored `osrs.widgets` HUD (compass, minimap, orbs, XP drops, inventory/prayer panels, chatbox, boss HP bar, and click markers).
+  - Authentic OpenRS2 prayer/PK headicons, `multihitsplats`, bitmap fonts, 3D inventory item icon projection, 3D HUD widget models (`type == 6`: Quest Complete parchment scroll, wax seal, and 3D reward items), and edge-anchored `osrs.widgets` HUD (compass, orbs, smooth 30 fps XP drops, inventory/prayer panels, formatted & word-wrapped chatbox, boss HP bar, and aspect-accurate click markers).
+  - **In-game 4×4 OSRS minimap:** Curved `Shaped` tiles, true `TextureDef` water colors, 1 px white walls/fences, red doors/gates, `mapscene` pixel-art trees/rocks/bushes, upright circular `WorldMapElement` map icons, and OSRS map dots (ground items, NPCs, player).
   - Jagex Index 4 procedural SFX synthesizer plus optional legacy `osrs.microphone` tracks or external `--voice` sidecar audio mixing.
 - **Security & Resource Hardening (`src/server.rs`, `src/discord.rs`, `src/video.rs`):**
-  - Constant-time SHA-256 route-token authentication, strict Discord webhook URL allowlist (SSRF-proof, redirects disabled), private `0600` config/token permissions on Unix, and bounded concurrency, multipart field, decompression, and rate-limit budgets.
-  - Immediate `202 Accepted` async queueing so Dink never times out, per-webhook `429 Retry-After` pacing, tail-trimmed clip duration (preserving deaths/drops at the end), and adaptive H.264/AAC encoding targeting Discord's 10 MB webhook cap.
+  - Constant-time SHA-256 route-token authentication, strict Discord webhook URL allowlist (SSRF-proof, redirects disabled), private `0600` config/token permissions on Unix, and bounded concurrency, multipart field, decompression, minimap/widget, and rate-limit budgets.
+  - Immediate `202 Accepted` async queueing so Dink never times out, per-webhook `429 Retry-After` pacing, tail-trimmed clip duration (preserving deaths/drops at the end), and adaptive H.264/AAC encoding (`CRF 20` default) targeting Discord's 10 MB webhook cap.
 
 ---
 
 ## FAQ & Troubleshooting
 
 - **Will this slow down RuneLite?**
-  No. Rendering uses 0% GPU, runs at lowered OS priority with 2 CPU threads, trims heavy decoded meshes from RAM right after each clip, and idles at ~80 MiB RAM.
+  No. Rendering uses 0% GPU, runs at lowered OS priority with 2 CPU threads (~115–180 MiB peak RAM while rendering a clip), trims heavy decoded meshes from RAM right after each clip, and idles at ~50 MiB RAM.
+- **What if port `8092` is already in use or blocked on Windows (`os error 10013`)?**
+  Windows Hyper-V, WSL2, and Docker Desktop sometimes reserve port ranges covering `8092`. `e4d-render quickstart` automatically detects port conflicts (`10013` / `10048`), switches to a free fallback port (or OS-assigned port), saves it to `config.json` and `dink-url.txt`, and prints the working URL. You can also choose a specific port anytime with `e4d-render quickstart --port 18092`.
 - **Where are my config, cache, and background logs stored?**
   - **Windows:** `%APPDATA%\e4d-render\` (`config.json`, `dink-url.txt`, `e4d-render.log`, `cache\`)
   - **macOS:** `~/Library/Application Support/e4d-render/` (logs: `~/Library/Logs/e4d-render.log`)

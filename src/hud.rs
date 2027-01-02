@@ -406,11 +406,16 @@ fn draw_minimap_wall(
     }
 }
 
+const MAX_MINIMAP_SPAN_TILES: usize = 192;
+const MAX_MINIMAP_ICONS_PER_PLANE: usize = 512;
+const MAX_WIDGET_3D_DRAWS_PER_FRAME: usize = 64;
+const MAX_WIDGET_3D_PREFETCH_MODELS: usize = 256;
+
 fn build_minimap_grids(
     rec: &Recording,
     palette: &[[u8; 3]],
     assets: Option<&AssetStore>,
-) -> Vec<Option<[MinimapPlaneGrid; 4]>> {
+) -> Vec<Option<[Option<MinimapPlaneGrid>; 4]>> {
     use crate::scene::{TILE_FACES, TILE_POINTS, TILE_VERTICES};
 
     let mapscene_sprites = assets.and_then(|a| a.sprites_by_name("mapscene", 317));
@@ -425,27 +430,41 @@ fn build_minimap_grids(
             let mut max_x = i32::MIN;
             let mut min_y = i32::MAX;
             let mut max_y = i32::MIN;
-            for &(tx, ty, _) in scene.terrain.tiles.keys() {
+            let mut active_planes = [false; 4];
+            for &(tx, ty, phys_plane) in scene.terrain.tiles.keys() {
                 min_x = min_x.min(tx);
                 max_x = max_x.max(tx);
                 min_y = min_y.min(ty);
                 max_y = max_y.max(ty);
+                let logical_plane = if phys_plane > 0 && scene.terrain.is_bridge(tx, ty) {
+                    phys_plane - 1
+                } else {
+                    phys_plane
+                };
+                active_planes[logical_plane.clamp(0, 3) as usize] = true;
             }
             let tiles_w = (max_x as i64 - min_x as i64 + 1) as usize;
             let tiles_h = (max_y as i64 - min_y as i64 + 1) as usize;
-            if tiles_w == 0 || tiles_h == 0 || tiles_w > 512 || tiles_h > 512 {
+            if tiles_w == 0
+                || tiles_h == 0
+                || tiles_w > MAX_MINIMAP_SPAN_TILES
+                || tiles_h > MAX_MINIMAP_SPAN_TILES
+            {
                 return None;
             }
             let px_w = tiles_w * 4;
             let px_h = tiles_h * 4;
 
-            let mut grids: [MinimapPlaneGrid; 4] = std::array::from_fn(|_| MinimapPlaneGrid {
-                min_x,
-                max_y,
-                px_w,
-                px_h,
-                pixels: vec![[18, 16, 18]; px_w * px_h],
-                icons: Vec::new(),
+            // Lazily allocate only planes that actually contain terrain tiles (saves 2-4x RAM per scene).
+            let mut grids: [Option<MinimapPlaneGrid>; 4] = std::array::from_fn(|p| {
+                active_planes[p].then(|| MinimapPlaneGrid {
+                    min_x,
+                    max_y,
+                    px_w,
+                    px_h,
+                    pixels: vec![[18, 16, 18]; px_w * px_h],
+                    icons: Vec::new(),
+                })
             });
 
             // Pass 1: Terrain tiles sorted by `(phys_plane, tx, ty)` so bridge water renders beneath bridge decks.
@@ -466,7 +485,9 @@ fn build_minimap_grids(
                 let p_idx = logical_plane.clamp(0, 3) as usize;
                 let base_gx = (tx - min_x) * 4;
                 let base_gy = (max_y - ty) * 4;
-                let grid = &mut grids[p_idx];
+                let Some(grid) = grids[p_idx].as_mut() else {
+                    continue;
+                };
 
                 match entry {
                     TileEntry::Paint {
@@ -631,26 +652,32 @@ fn build_minimap_grids(
                         } else {
                             [238, 238, 238]
                         };
-                        draw_minimap_wall(
-                            &mut grids[p_idx],
-                            gx,
-                            gy,
-                            ev.obj_type,
-                            ev.orientation,
-                            col,
-                        );
+                        if let Some(grid) = grids[p_idx].as_mut() {
+                            draw_minimap_wall(
+                                grid,
+                                gx,
+                                gy,
+                                ev.obj_type,
+                                ev.orientation,
+                                col,
+                            );
+                        }
                     }
 
                     if def.map_area_id >= 0 {
                         if let Some(area) = assets_ref.area(def.map_area_id as u32) {
                             if area.draw_on_minimap && area.sprite_id >= 0 {
                                 let sid = area.sprite_id as u32;
-                                if seen_icons[p_idx].insert((sid, ev.x, ev.y)) {
-                                    grids[p_idx].icons.push(MinimapIcon {
-                                        tile_x: ev.x as f32 + foot_x as f32 * 0.5,
-                                        tile_y: ev.y as f32 + foot_y as f32 * 0.5,
-                                        sprite_id: sid,
-                                    });
+                                if let Some(grid) = grids[p_idx].as_mut() {
+                                    if grid.icons.len() < MAX_MINIMAP_ICONS_PER_PLANE
+                                        && seen_icons[p_idx].insert((sid, ev.x, ev.y))
+                                    {
+                                        grid.icons.push(MinimapIcon {
+                                            tile_x: ev.x as f32 + foot_x as f32 * 0.5,
+                                            tile_y: ev.y as f32 + foot_y as f32 * 0.5,
+                                            sprite_id: sid,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -661,10 +688,12 @@ fn build_minimap_grids(
                     // Deterministic sort so overlapping canopies always draw consistently.
                     mapscene_draws.sort_unstable_by_key(|&(p, x, y, id)| (p, y, x, id));
                     for (p_idx, cx_px, cy_px, scene_id) in mapscene_draws {
-                        if let Some(sp) = ms_frames.get(scene_id) {
+                        if let (Some(sp), Some(grid)) =
+                            (ms_frames.get(scene_id), grids[p_idx].as_mut())
+                        {
                             let w = sp.max_width.max(sp.width) as i32;
                             let h = sp.max_height.max(sp.height) as i32;
-                            grids[p_idx].blit_sprite(cx_px - w / 2, cy_px - h / 2, sp);
+                            grid.blit_sprite(cx_px - w / 2, cy_px - h / 2, sp);
                         }
                     }
                 }
@@ -707,7 +736,9 @@ pub struct HudRenderer {
     /// Dynamic child indices `d` ever observed under Group 122 container `k` (for entry-glide lookup).
     xp_dynamic_children: HashMap<u32, Vec<u32>>,
     /// Pre-baked per-scene minimap tile colors (`[scene_idx][logical_plane]`).
-    minimap_grids: Vec<Option<[MinimapPlaneGrid; 4]>>,
+    minimap_grids: Vec<Option<[Option<MinimapPlaneGrid>; 4]>>,
+    /// Cached authentic OSRS minimap dot sprites `[red_item, yellow_npc, white_player]` (resolved once).
+    minimap_dots: [Option<SpriteFrame>; 3],
     item_icons: ItemIconCache,
     widget_models: WidgetModelCache,
 }
@@ -723,12 +754,34 @@ impl HudRenderer {
                 comp_tracks,
                 xp_dynamic_children,
                 minimap_grids: Vec::new(),
+                minimap_dots: [None, None, None],
                 item_icons: Mutex::new(HashMap::new()),
                 widget_models: Mutex::new(HashMap::new()),
             };
         }
 
         let minimap_grids = build_minimap_grids(rec, palette, assets);
+        let minimap_dots = if let Some(a) = assets {
+            let mapdots_frames = a.sprites_by_name("mapdots", 0);
+            let item_dot = mapdots_frames
+                .as_deref()
+                .and_then(|v| (v.len() >= 3).then(|| &v[0]))
+                .cloned()
+                .or_else(|| a.sprites(300).and_then(|v| v.first().cloned()));
+            let npc_dot = mapdots_frames
+                .as_deref()
+                .and_then(|v| (v.len() >= 3).then(|| &v[1]))
+                .cloned()
+                .or_else(|| a.sprites(511).and_then(|v| v.first().cloned()));
+            let player_dot = mapdots_frames
+                .as_deref()
+                .and_then(|v| (v.len() >= 3).then(|| &v[2]))
+                .cloned()
+                .or_else(|| a.sprites(512).and_then(|v| v.first().cloned()));
+            [item_dot, npc_dot, player_dot]
+        } else {
+            [None, None, None]
+        };
 
         let mut cur = HudState::default();
         let mut i = 0usize;
@@ -766,6 +819,7 @@ impl HudRenderer {
             comp_tracks,
             xp_dynamic_children,
             minimap_grids,
+            minimap_dots,
             item_icons: Mutex::new(HashMap::new()),
             widget_models: Mutex::new(HashMap::new()),
         }
@@ -777,6 +831,7 @@ impl HudRenderer {
             comp_tracks: HashMap::new(),
             xp_dynamic_children: HashMap::new(),
             minimap_grids: Vec::new(),
+            minimap_dots: [None, None, None],
             item_icons: Mutex::new(HashMap::new()),
             widget_models: Mutex::new(HashMap::new()),
         }
@@ -856,7 +911,9 @@ impl HudRenderer {
                         if mid >= 0 {
                             match mtype {
                                 1 => {
-                                    raw_widget_model_ids.insert(mid as u32);
+                                    if raw_widget_model_ids.len() < MAX_WIDGET_3D_PREFETCH_MODELS {
+                                        raw_widget_model_ids.insert(mid as u32);
+                                    }
                                 }
                                 4 => {
                                     item_ids.insert(mid as u32);
@@ -1001,10 +1058,12 @@ impl HudRenderer {
             comp_tracks: &self.comp_tracks,
             xp_dynamic_children: &self.xp_dynamic_children,
             minimap_grids: &self.minimap_grids,
+            minimap_dots: &self.minimap_dots,
             mounted: &mounted,
             scale,
             item_icons: &self.item_icons,
             widget_models: &self.widget_models,
+            widget_3d_draws: 0,
             click_layout: record_click_layout.then_some(&mut click_layout),
         };
 
@@ -1143,11 +1202,13 @@ struct DrawCtx<'a> {
     state: &'a HudState,
     comp_tracks: &'a HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>>,
     xp_dynamic_children: &'a HashMap<u32, Vec<u32>>,
-    minimap_grids: &'a [Option<[MinimapPlaneGrid; 4]>],
+    minimap_grids: &'a [Option<[Option<MinimapPlaneGrid>; 4]>],
+    minimap_dots: &'a [Option<SpriteFrame>; 3],
     mounted: &'a HashMap<(u32, u32), Vec<u32>>,
     scale: f32,
     item_icons: &'a ItemIconCache,
     widget_models: &'a WidgetModelCache,
+    widget_3d_draws: usize,
     click_layout: Option<&'a mut HudClickLayout>,
 }
 
@@ -1771,6 +1832,7 @@ fn draw_resolved_comp(
                         ctx.assets,
                         ctx.palette,
                         ctx.minimap_grids,
+                        ctx.minimap_dots,
                         ctx.actor_positions,
                         ctx.cam_yaw_2048,
                         ctx.t,
@@ -1856,9 +1918,11 @@ fn draw_resolved_comp(
         }
         6 if opacity > 0 => {
             // 3D widget model (Quest Complete parchment scroll, wax seal, reward item, etc.).
-            // OSRS clips type-6 models to the parent container's `clip` rect while projecting
-            // around the component's own layout box center (`rect.x + rect.w/2, rect.y + rect.h/2`).
-            draw_widget_model_3d(ctx, comp, rect, clip, opacity);
+            // Cap per-frame 3D HUD draws so crafted .e4d payloads cannot trigger scratch-buffer churn.
+            if ctx.widget_3d_draws < MAX_WIDGET_3D_DRAWS_PER_FRAME {
+                ctx.widget_3d_draws += 1;
+                draw_widget_model_3d(ctx, comp, rect, clip, opacity);
+            }
         }
         9 if opacity > 0 => {
             // Line
@@ -1960,7 +2024,8 @@ fn draw_minimap_circle(
     rec: &Recording,
     assets: &AssetStore,
     palette: &[[u8; 3]],
-    minimap_grids: &[Option<[MinimapPlaneGrid; 4]>],
+    minimap_grids: &[Option<[Option<MinimapPlaneGrid>; 4]>],
+    minimap_dots: &[Option<SpriteFrame>; 3],
     actor_positions: &HashMap<&str, [f32; 3]>,
     cam_yaw_2048: f32,
     t: f64,
@@ -2002,7 +2067,7 @@ fn draw_minimap_circle(
     let fast_grid = minimap_grids
         .get(scene_idx)
         .and_then(|opt| opt.as_ref())
-        .map(|planes| &planes[pplane.clamp(0, 3) as usize]);
+        .and_then(|planes| planes[pplane.clamp(0, 3) as usize].as_ref());
 
     // 1. Pre-baked 4x4 px/tile terrain, curved tile shapes, white walls, red doors & `mapscene` trees
     if let Some(grid) = fast_grid {
@@ -2101,23 +2166,7 @@ fn draw_minimap_circle(
         }
     }
 
-    // Load authentic OSRS `mapdots` sprites (multi-frame `"mapdots"` or individual 300/511/512 sprites).
-    let mapdots_frames = assets.sprites_by_name("mapdots", 0);
-    let item_dot_sp = mapdots_frames
-        .as_deref()
-        .and_then(|v| (v.len() >= 3).then(|| &v[0]))
-        .cloned()
-        .or_else(|| assets.sprites(300).and_then(|v| v.first().cloned()));
-    let npc_dot_sp = mapdots_frames
-        .as_deref()
-        .and_then(|v| (v.len() >= 3).then(|| &v[1]))
-        .cloned()
-        .or_else(|| assets.sprites(511).and_then(|v| v.first().cloned()));
-    let player_dot_sp = mapdots_frames
-        .as_deref()
-        .and_then(|v| (v.len() >= 3).then(|| &v[2]))
-        .cloned()
-        .or_else(|| assets.sprites(512).and_then(|v| v.first().cloned()));
+    let [item_dot_sp, npc_dot_sp, player_dot_sp] = minimap_dots;
 
     let dot_r2 = (radius - 3.0) * (radius - 3.0);
     let draw_dot = |fb: &mut FrameBuffer,

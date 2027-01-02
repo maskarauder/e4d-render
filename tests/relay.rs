@@ -830,6 +830,76 @@ fn quickstart_setup_only_creates_desktop_config_and_reuses_url() {
 }
 
 #[test]
+fn quickstart_port_fallback_avoids_busy_port_and_persists_url() {
+    // 1. Direct unit check of `bind_listener_with_fallback` when preferred port is already held.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dummy busy port");
+    let busy_addr = occupied.local_addr().unwrap();
+    let (fallback_listener, actual_addr, first_err) =
+        e4d_render::server::bind_listener_with_fallback(busy_addr)
+            .expect("fallback bind should succeed");
+    assert_ne!(actual_addr.port(), busy_addr.port());
+    assert!(first_err.is_some(), "expected initial bind error to be reported");
+    drop(fallback_listener);
+
+    // 2. End-to-end `quickstart --setup-only --port <busy>` switches ports, saves config.json
+    //    and dink-url.txt with the working port, and prints a fallback notice.
+    let dir = std::env::temp_dir().join(format!(
+        "e4d-port-fallback-test-{}",
+        e4d_render::queue::RenderJob::generate_id()
+    ));
+    let _guard = TempDirGuard(dir.clone());
+    let cfg_path = dir.join("config.json");
+    let watch_dir = dir.join("clips");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_e4d-render");
+    let webhook =
+        "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345";
+    let busy_port_str = busy_addr.port().to_string();
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "quickstart",
+            "--setup-only",
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--discord-webhook",
+            webhook,
+            "--watch-dir",
+            &watch_dir.to_string_lossy(),
+            "--port",
+            &busy_port_str,
+        ])
+        .output()
+        .expect("run e4d-render quickstart on occupied port");
+    assert!(
+        out.status.success(),
+        "quickstart port fallback failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cfg = ServiceConfig::load(&cfg_path).unwrap();
+    assert_ne!(cfg.listen, busy_addr.to_string());
+    let saved_url = std::fs::read_to_string(dir.join("dink-url.txt"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(
+        saved_url.starts_with(&format!("http://{}/v1/dink/", cfg.listen)),
+        "expected saved URL '{}' to match fallback listen '{}'",
+        saved_url,
+        cfg.listen
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&saved_url), "stdout missing fallback URL:\n{}", stdout);
+    assert!(
+        stdout.contains("Automatically switched to"),
+        "stdout missing fallback notice:\n{}",
+        stdout
+    );
+}
+
+#[test]
 fn embertide_clip_links_lookup_sanitizes_and_skips_expired() {
     let dir = std::env::temp_dir().join(format!(
         "e4d-links-test-{}",

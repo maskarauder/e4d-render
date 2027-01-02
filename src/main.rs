@@ -1003,7 +1003,8 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .or(env_webhook);
 
-    let (mut cfg, dink_url) = if config_path.exists() {
+    let existed_before = config_path.exists();
+    let (mut cfg, mut dink_url) = if existed_before {
         let mut cfg = ServiceConfig::load(&config_path)?;
         let mut dirty = false;
 
@@ -1225,6 +1226,108 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         .with_context(|| format!("FFmpeg not found. {}", ffmpeg_install_hint()))?;
     check_cache_dir_writable(Path::new(&cfg.cache_dir))?;
 
+    // Check if an existing `e4d-render` instance is already serving on this loopback port (e.g.,
+    // started silently at Windows login) BEFORE attempting any bind or port fallback.
+    let existing_relay = probe_running_relay(&cfg.listen);
+
+    // Initialize logging and run verified auto-update BEFORE binding the HTTP socket so a
+    // self-update relaunch never holds the port open against the newly spawned process.
+    let should_auto_update = !args.setup_only
+        && existing_relay.is_none()
+        && !cfg!(debug_assertions)
+        && !args.no_autoupdate
+        && cfg.auto_update != Some(false)
+        && std::env::var_os(SKIP_UPDATE_ENV).is_none();
+
+    if !args.setup_only && existing_relay.is_none() {
+        if args.background {
+            init_tracing_to_file(&log_file);
+        } else {
+            init_tracing(false);
+        }
+    }
+
+    if should_auto_update {
+        match check_and_apply_update() {
+            Ok(UpdateOutcome::Installed { from, to, exe_path }) => {
+                tracing::info!(
+                    from = %from,
+                    to = %to,
+                    exe = %exe_path.display(),
+                    "installed verified update; restarting into new release"
+                );
+                if !args.background {
+                    println!("Updated e4d-render v{} -> {}; restarting...", from, to);
+                }
+                if let Err(err) = relaunch_updated_binary(&exe_path, args.background) {
+                    tracing::warn!(error = %err, "failed to relaunch updated binary; continuing with current version");
+                }
+            }
+            Ok(UpdateOutcome::AvailableReadOnly {
+                current,
+                latest,
+                url,
+            }) => {
+                tracing::info!(
+                    current = %current,
+                    latest = %latest,
+                    url = %url,
+                    "newer release available (install folder is read-only)"
+                );
+            }
+            Ok(UpdateOutcome::UpToDate { .. }) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "auto-update check failed; continuing startup");
+            }
+        }
+    }
+
+    // Bind (or probe, for `--setup-only`) the HTTP listener BEFORE printing the Dink URL so that
+    // if the configured port (e.g. 8092) is blocked by a Windows Hyper-V/WSL2/Docker excluded port
+    // reservation (os error 10013) or another app (os error 10048), we automatically pick a working
+    // port, persist it to config.json + dink-url.txt, and show the real working URL.
+    let mut port_fallback_notice: Option<(std::net::SocketAddr, std::net::SocketAddr, String)> =
+        None;
+    let bound_listener: Option<std::net::TcpListener> = if existing_relay.is_none() {
+        let desired_addr: std::net::SocketAddr = cfg
+            .listen
+            .parse()
+            .with_context(|| format!("parsing listen address '{}'", cfg.listen))?;
+        let (listener, actual_addr, first_err) =
+            e4d_render::server::bind_listener_with_fallback(desired_addr)?;
+        if actual_addr != desired_addr {
+            cfg.listen = actual_addr.to_string();
+            write_private_config(&config_path, &cfg, true)?;
+            if let Some(ref cur_url) = dink_url {
+                if let Some((_, tok)) = cur_url.rsplit_once("/v1/dink/") {
+                    let updated = format!("http://{}/v1/dink/{}", cfg.listen, tok);
+                    let _ = write_private_text_file(&url_file, &format!("{}\n", updated));
+                    dink_url = Some(updated);
+                }
+            }
+            let reason = first_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "ephemeral port requested".to_string());
+            if !args.setup_only {
+                tracing::warn!(
+                    requested = %desired_addr,
+                    selected = %actual_addr,
+                    reason = %reason,
+                    "preferred listen port unavailable; switched to fallback port and updated config.json"
+                );
+            }
+            port_fallback_notice = Some((desired_addr, actual_addr, reason));
+        }
+        if args.setup_only {
+            drop(listener);
+            None
+        } else {
+            Some(listener)
+        }
+    } else {
+        None
+    };
+
     if !args.background {
         println!("============================================================");
         println!("  e4d-render — Local RuneLite / Dink Webhook Relay");
@@ -1279,6 +1382,23 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
             "  3D replay:  embertide_link={} (reads clip-links.json)",
             cfg.defaults.include_embertide_link
         );
+        if let Some((orig, actual, ref reason)) = port_fallback_notice {
+            println!();
+            println!(
+                "  NOTE: Port {} was unavailable ({}).",
+                orig.port(),
+                reason
+            );
+            println!(
+                "        Automatically switched to {} and saved it to config.json.",
+                actual
+            );
+            if existed_before {
+                println!(
+                    "        Update RuneLite -> Dink -> Primary Webhook URLs to the new URL below."
+                );
+            }
+        }
         println!();
         if let Some(ref url) = dink_url {
             println!("  Paste this URL into RuneLite -> Dink -> Primary Webhook URLs:");
@@ -1303,9 +1423,7 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         return Ok(());
     }
 
-    // If an existing instance is already serving on this loopback port (e.g., started silently
-    // at Windows login), report status cleanly instead of failing with "address already in use".
-    if let Some(running_ver) = probe_running_relay(&cfg.listen) {
+    if let Some(running_ver) = existing_relay {
         if !args.background {
             println!();
             println!(
@@ -1321,59 +1439,12 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Check for a newer signed GitHub Release on startup (skipped in debug builds, when
-    // opted out, or immediately after a self-update re-exec).
-    let should_auto_update = !cfg!(debug_assertions)
-        && !args.no_autoupdate
-        && cfg.auto_update != Some(false)
-        && std::env::var_os(SKIP_UPDATE_ENV).is_none();
-
-    if args.background {
-        init_tracing_to_file(&log_file);
-    } else {
-        init_tracing(false);
-    }
-
-    if should_auto_update {
-        match check_and_apply_update() {
-            Ok(UpdateOutcome::Installed { from, to, exe_path }) => {
-                tracing::info!(
-                    from = %from,
-                    to = %to,
-                    exe = %exe_path.display(),
-                    "installed verified update; restarting into new release"
-                );
-                if !args.background {
-                    println!("Updated e4d-render v{} -> {}; restarting...", from, to);
-                }
-                if let Err(err) = relaunch_updated_binary(&exe_path, args.background) {
-                    tracing::warn!(error = %err, "failed to relaunch updated binary; continuing with current version");
-                }
-            }
-            Ok(UpdateOutcome::AvailableReadOnly {
-                current,
-                latest,
-                url,
-            }) => {
-                tracing::info!(
-                    current = %current,
-                    latest = %latest,
-                    url = %url,
-                    "newer release available (install folder is read-only)"
-                );
-            }
-            Ok(UpdateOutcome::UpToDate { .. }) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "auto-update check failed; continuing startup");
-            }
-        }
-    }
-
+    let listener = bound_listener.expect("listener bound when no existing relay is running");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building Tokio runtime")?;
-    rt.block_on(e4d_render::server::run_server(cfg))
+    rt.block_on(e4d_render::server::run_server_with_listener(cfg, listener))
 }
 
 fn pause_own_console() {
@@ -1384,7 +1455,18 @@ fn pause_own_console() {
 }
 
 fn probe_running_relay(listen: &str) -> Option<String> {
-    let url = format!("http://{}/healthz", listen);
+    let target = match listen.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() => {
+            if addr.is_ipv6() {
+                format!("[::1]:{}", addr.port())
+            } else {
+                format!("127.0.0.1:{}", addr.port())
+            }
+        }
+        Ok(addr) => addr.to_string(),
+        Err(_) => listen.to_string(),
+    };
+    let url = format!("http://{}/healthz", target);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(350))
         .timeout_read(Duration::from_millis(450))
@@ -1393,7 +1475,9 @@ fn probe_running_relay(listen: &str) -> Option<String> {
     if resp.status() != 200 {
         return None;
     }
-    let body = resp.into_string().ok()?;
+    let mut body = String::new();
+    let mut limited = std::io::Read::take(resp.into_reader(), 4096);
+    std::io::Read::read_to_string(&mut limited, &mut body).ok()?;
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
     if val.get("status").and_then(|v| v.as_str()) == Some("ok") {
         return Some(

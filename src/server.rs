@@ -766,8 +766,110 @@ fn is_image_magic(bytes: &[u8]) -> bool {
     false
 }
 
+/// Curated loopback fallback ports spread 10,000 apart so a single Windows Hyper-V / WSL2 / WinNAT
+/// 100-port excluded range around `8092` is jumped over on the first attempt before falling back
+/// to an OS-assigned ephemeral port (`:0`).
+const FALLBACK_PORTS: &[u16] = &[
+    18092, 28092, 38092, 48092, 8093, 8094, 8095, 8096, 8097, 8098, 8099, 19092, 29092, 39092,
+];
+
+fn is_port_unavailable_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+    ) || matches!(err.raw_os_error(), Some(10013) | Some(10048))
+}
+
+/// Bind a nonblocking TCP listener on `preferred`, falling back to alternative stable ports and
+/// finally an OS-assigned ephemeral port (`:0`) when `preferred` is blocked by an existing process
+/// (`AddrInUse` / Windows `10048`) or a Windows Hyper-V/WSL2/Docker excluded port reservation
+/// (`PermissionDenied` / Windows `10013`).
+///
+/// Returns `(listener, actual_local_addr, initial_bind_error_if_fallback_used)`.
+pub fn bind_listener_with_fallback(
+    preferred: SocketAddr,
+) -> Result<(std::net::TcpListener, SocketAddr, Option<std::io::Error>)> {
+    match std::net::TcpListener::bind(preferred) {
+        Ok(listener) => {
+            listener
+                .set_nonblocking(true)
+                .context("setting TCP listener nonblocking")?;
+            let actual = listener
+                .local_addr()
+                .context("reading bound HTTP listener address")?;
+            Ok((listener, actual, None))
+        }
+        Err(first_err) => {
+            if !is_port_unavailable_error(&first_err) {
+                return Err(first_err)
+                    .with_context(|| format!("binding HTTP listener on {}", preferred));
+            }
+
+            let ip = preferred.ip();
+            for &port in FALLBACK_PORTS {
+                if port == preferred.port() {
+                    continue;
+                }
+                let candidate = SocketAddr::new(ip, port);
+                if let Ok(listener) = std::net::TcpListener::bind(candidate) {
+                    listener
+                        .set_nonblocking(true)
+                        .context("setting fallback TCP listener nonblocking")?;
+                    let actual = listener
+                        .local_addr()
+                        .context("reading fallback HTTP listener address")?;
+                    return Ok((listener, actual, Some(first_err)));
+                }
+            }
+
+            // Final fallback: let the OS choose an unreserved ephemeral port (`:0`).
+            let ephemeral = SocketAddr::new(ip, 0);
+            let listener = std::net::TcpListener::bind(ephemeral).with_context(|| {
+                format!(
+                    "binding HTTP listener on {} failed ({}); fallback ephemeral bind on {} also failed",
+                    preferred, first_err, ephemeral
+                )
+            })?;
+            listener
+                .set_nonblocking(true)
+                .context("setting ephemeral TCP listener nonblocking")?;
+            let actual = listener
+                .local_addr()
+                .context("reading ephemeral HTTP listener address")?;
+            Ok((listener, actual, Some(first_err)))
+        }
+    }
+}
+
 /// Run the HTTP webhook relay + local worker pool until `SIGINT` / `SIGTERM`.
 pub async fn run_server(cfg: ServiceConfig) -> Result<()> {
+    cfg.validate()?;
+    let addr: SocketAddr = cfg
+        .listen
+        .parse()
+        .with_context(|| format!("parsing listen address '{}'", cfg.listen))?;
+    let std_listener = std::net::TcpListener::bind(addr).map_err(|err| {
+        if is_port_unavailable_error(&err) {
+            anyhow::anyhow!(
+                "binding HTTP listener on {}: {} (if on Windows, this port may be in use or reserved by Hyper-V/WSL2/Docker — run `e4d-render quickstart` for automatic port fallback or change \"listen\" in config.json)",
+                addr,
+                err
+            )
+        } else {
+            anyhow::anyhow!("binding HTTP listener on {}: {}", addr, err)
+        }
+    })?;
+    std_listener
+        .set_nonblocking(true)
+        .context("setting TCP listener nonblocking")?;
+    run_server_with_listener(cfg, std_listener).await
+}
+
+/// Run the HTTP webhook relay + local worker pool on an already-bound nonblocking `TcpListener`.
+pub async fn run_server_with_listener(
+    cfg: ServiceConfig,
+    std_listener: std::net::TcpListener,
+) -> Result<()> {
     cfg.validate()?;
     if cfg.worker.low_priority {
         let ok = crate::platform::apply_low_process_priority();
@@ -776,10 +878,11 @@ pub async fn run_server(cfg: ServiceConfig) -> Result<()> {
             "desktop safety mode: requested low OS process priority"
         );
     }
-    let addr: SocketAddr = cfg
-        .listen
-        .parse()
-        .with_context(|| format!("parsing listen address '{}'", cfg.listen))?;
+    let listener = TcpListener::from_std(std_listener)
+        .context("adopting bound HTTP TCP listener into Tokio")?;
+    let actual_addr = listener
+        .local_addr()
+        .context("reading bound HTTP listener local address")?;
 
     let cfg = Arc::new(cfg);
     let (queue_tx, queue_rx) = create_local_queue(cfg.worker.max_queue);
@@ -800,12 +903,8 @@ pub async fn run_server(cfg: ServiceConfig) -> Result<()> {
     ));
     let app = build_router(state);
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding HTTP listener on {}", addr))?;
-
     info!(
-        listen = %addr,
+        listen = %actual_addr,
         routes = cfg.routes.len(),
         concurrency = cfg.worker.concurrency,
         max_queue = cfg.worker.max_queue,
