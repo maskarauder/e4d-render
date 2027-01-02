@@ -294,6 +294,181 @@ impl FrameBuffer {
         apply_post_processing_rgb(&mut self.rgb, self.width, self.height, post);
     }
 
+    /// Lightweight FXAA 3.11 pass applied exclusively to the 3D scene buffer BEFORE drawing 2D
+    /// overlays and pixel-art HUD widgets—eliminates jagged polygon edges and sub-pixel shimmer on
+    /// zoomed-out foliage/fences while keeping text and icons razor-sharp.
+    pub fn apply_fxaa(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        if w < 4 || h < 4 {
+            return;
+        }
+        let n = w * h;
+        let mut luma = vec![0.0f32; n];
+        for (i, lum) in luma.iter_mut().enumerate() {
+            let p = i * 3;
+            *lum = (0.299 * self.rgb[p] as f32
+                + 0.587 * self.rgb[p + 1] as f32
+                + 0.114 * self.rgb[p + 2] as f32)
+                * (1.0 / 255.0);
+        }
+
+        let src = self.rgb.clone();
+        const EDGE_THRESHOLD: f32 = 0.125;
+        const EDGE_THRESHOLD_MIN: f32 = 0.045;
+        const SUBPIX_QUALITY: f32 = 0.65;
+        const SEARCH_STEPS: [i32; 5] = [1, 1, 2, 2, 4];
+
+        let sample_rgb = |fx: f32, fy: f32| -> [u8; 3] {
+            let x = fx.clamp(0.0, (w - 1) as f32);
+            let y = fy.clamp(0.0, (h - 1) as f32);
+            let x0 = x.floor() as usize;
+            let y0 = y.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = x - x0 as f32;
+            let ty = y - y0 as f32;
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let p00 = (y0 * w + x0) * 3;
+            let p10 = (y0 * w + x1) * 3;
+            let p01 = (y1 * w + x0) * 3;
+            let p11 = (y1 * w + x1) * 3;
+            let mut out = [0u8; 3];
+            for c in 0..3 {
+                let v = src[p00 + c] as f32 * w00
+                    + src[p10 + c] as f32 * w10
+                    + src[p01 + c] as f32 * w01
+                    + src[p11 + c] as f32 * w11;
+                out[c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out
+        };
+
+        let sample_luma = |fx: f32, fy: f32| -> f32 {
+            let ix = fx.round().clamp(0.0, (w - 1) as f32) as usize;
+            let iy = fy.round().clamp(0.0, (h - 1) as f32) as usize;
+            luma[iy * w + ix]
+        };
+
+        for y in 1..(h - 1) {
+            let row = y * w;
+            for x in 1..(w - 1) {
+                let idx = row + x;
+                let lm = luma[idx];
+                let ln = luma[idx - w];
+                let ls = luma[idx + w];
+                let lw = luma[idx - 1];
+                let le = luma[idx + 1];
+
+                let lmin = lm.min(ln.min(ls)).min(lw.min(le));
+                let lmax = lm.max(ln.max(ls)).max(lw.max(le));
+                let lrange = lmax - lmin;
+                if lrange < EDGE_THRESHOLD_MIN.max(lmax * EDGE_THRESHOLD) {
+                    continue;
+                }
+
+                let lnw = luma[idx - w - 1];
+                let lne = luma[idx - w + 1];
+                let lsw = luma[idx + w - 1];
+                let lse = luma[idx + w + 1];
+
+                let l_ns = ln + ls;
+                let l_we = lw + le;
+                let l_nw_ne = lnw + lne;
+                let l_sw_se = lsw + lse;
+                let l_nw_sw = lnw + lsw;
+                let l_ne_se = lne + lse;
+
+                // Subpixel aliasing factor
+                let avg = (2.0 * (l_ns + l_we) + l_nw_ne + l_sw_se) * (1.0 / 12.0);
+                let subpix_off1 = ((avg - lm).abs() / lrange).clamp(0.0, 1.0);
+                let subpix_off2 = (-2.0 * subpix_off1 + 3.0) * subpix_off1 * subpix_off1;
+                let subpix_final = subpix_off2 * subpix_off2 * SUBPIX_QUALITY;
+
+                // Determine horizontal vs vertical edge orientation
+                let edge_h = (l_nw_ne - 2.0 * ln).abs()
+                    + 2.0 * (l_we - 2.0 * lm).abs()
+                    + (l_sw_se - 2.0 * ls).abs();
+                let edge_v = (l_nw_sw - 2.0 * lw).abs()
+                    + 2.0 * (l_ns - 2.0 * lm).abs()
+                    + (l_ne_se - 2.0 * le).abs();
+                let is_horiz = edge_h >= edge_v;
+
+                let (l1, l2) = if is_horiz { (ln, ls) } else { (lw, le) };
+                let g1 = (l1 - lm).abs();
+                let g2 = (l2 - lm).abs();
+                let step_sign: f32 = if g1 >= g2 { -1.0 } else { 1.0 };
+                let grad_scaled = 0.25 * g1.max(g2);
+                let luma_local_avg = 0.5 * (if g1 >= g2 { l1 } else { l2 } + lm);
+
+                let (mut cur_x, mut cur_y) = (x as f32, y as f32);
+                if is_horiz {
+                    cur_y += step_sign * 0.5;
+                } else {
+                    cur_x += step_sign * 0.5;
+                }
+                let (ox, oy) = if is_horiz { (1.0, 0.0) } else { (0.0, 1.0) };
+
+                let (mut px1, mut py1) = (cur_x - ox, cur_y - oy);
+                let (mut px2, mut py2) = (cur_x + ox, cur_y + oy);
+                let mut end1 = sample_luma(px1, py1) - luma_local_avg;
+                let mut end2 = sample_luma(px2, py2) - luma_local_avg;
+                let mut reached1 = end1.abs() >= grad_scaled;
+                let mut reached2 = end2.abs() >= grad_scaled;
+
+                for &step in &SEARCH_STEPS {
+                    if reached1 && reached2 {
+                        break;
+                    }
+                    let sf = step as f32;
+                    if !reached1 {
+                        px1 -= ox * sf;
+                        py1 -= oy * sf;
+                        end1 = sample_luma(px1, py1) - luma_local_avg;
+                        reached1 = end1.abs() >= grad_scaled;
+                    }
+                    if !reached2 {
+                        px2 += ox * sf;
+                        py2 += oy * sf;
+                        end2 = sample_luma(px2, py2) - luma_local_avg;
+                        reached2 = end2.abs() >= grad_scaled;
+                    }
+                }
+
+                let (d1, d2) = if is_horiz {
+                    (x as f32 - px1, px2 - x as f32)
+                } else {
+                    (y as f32 - py1, py2 - y as f32)
+                };
+                let is_d1 = d1 < d2;
+                let d_min = d1.min(d2);
+                let span = (d1 + d2).max(1.0);
+                let pixel_off = -d_min / span + 0.5;
+                let is_center_smaller = lm < luma_local_avg;
+                let correct_var = ((if is_d1 { end1 } else { end2 }) < 0.0) != is_center_smaller;
+                let final_off = if correct_var {
+                    pixel_off.max(subpix_final)
+                } else {
+                    subpix_final
+                };
+
+                let (sx, sy) = if is_horiz {
+                    (x as f32, y as f32 + step_sign * final_off)
+                } else {
+                    (x as f32 + step_sign * final_off, y as f32)
+                };
+                let col = sample_rgb(sx, sy);
+                let p = idx * 3;
+                self.rgb[p] = col[0];
+                self.rgb[p + 1] = col[1];
+                self.rgb[p + 2] = col[2];
+            }
+        }
+    }
+
     pub fn draw_world_tri(
         &mut self,
         cam: &Camera,
@@ -675,7 +850,20 @@ impl FrameBuffer {
         let width_usize = self.width;
         let height_usize = self.height;
         if let Some((tp, anim_u, anim_v)) = tex {
-            let tpix = &tp.pixels;
+            // Select isotropic mipmap level once per triangle from UV area vs screen pixel area.
+            let uv_area_2x = ((b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u)).abs();
+            let texels_per_px = ((uv_area_2x * (128.0 * 128.0)) / area.max(0.5)).sqrt();
+            let mip_level: usize = if texels_per_px <= 1.4 {
+                0
+            } else if texels_per_px <= 2.8 {
+                1
+            } else if texels_per_px <= 5.6 {
+                2
+            } else if texels_per_px <= 11.2 {
+                3
+            } else {
+                4
+            };
             for py in min_y..=max_y {
                 let mut w0 = w0_row;
                 let mut w1 = w1_row;
@@ -699,9 +887,7 @@ impl FrameBuffer {
                         if z_test < self.depth[idx] {
                             let u = (l0 * uz0 + l1 * uz1 + l2 * uz2) * z + anim_u;
                             let v = (l0 * vz0 + l1 * vz1 + l2 * vz2) * z + anim_v;
-                            let tx = ((u * 128.0).floor() as i32) & 127;
-                            let ty = ((v * 128.0).floor() as i32) & 127;
-                            let [tr, tg, tb, ta] = tpix[(ty as usize) * 128 + (tx as usize)];
+                            let [tr, tg, tb, ta] = tp.sample_bilinear(mip_level, u, v);
                             if ta > 0 {
                                 // `r/g/b` carry RGB vertex tint/luminance (grayscale in Vanilla, colored lighting in 117 HD)
                                 let sr = ((l0 * r0 + l1 * r1 + l2 * r2) * (1.0 / 255.0) * bright_tex_scale).min(1.18);
@@ -1383,5 +1569,35 @@ mod tests {
         // Way above/below viewport (at z=500, half_tan_y = 270/480 = 0.5625 => edge at |y| = 281.25)
         assert!(!cam.sphere_visible(0.0, 500.0, 500.0, 50.0, 4000.0));
         assert!(cam.sphere_visible(0.0, 310.0, 500.0, 50.0, 4000.0));
+    }
+
+    #[test]
+    fn fxaa_smooths_high_contrast_diagonal_edge_and_preserves_flat_regions() {
+        let mut fb = FrameBuffer::new(32, 32, [20, 20, 20]);
+        // Draw a sharp high-contrast white diagonal step on dark background
+        for y in 0..32 {
+            for x in 0..32 {
+                let p = (y * 32 + x) * 3;
+                let v = if x > y + 2 { 240u8 } else { 20u8 };
+                fb.rgb[p] = v;
+                fb.rgb[p + 1] = v;
+                fb.rgb[p + 2] = v;
+            }
+        }
+        fb.apply_fxaa();
+        // Flat corner pixels must remain completely untouched
+        assert_eq!(&fb.rgb[(2 * 32 + 28) * 3..(2 * 32 + 28) * 3 + 3], &[240, 240, 240]);
+        assert_eq!(&fb.rgb[(28 * 32 + 2) * 3..(28 * 32 + 2) * 3 + 3], &[20, 20, 20]);
+        // Diagonal edge pixels must have smooth intermediate anti-aliased values
+        let mut smoothed = 0usize;
+        for y in 4..26 {
+            for x in 4..26 {
+                let v = fb.rgb[(y * 32 + x) * 3];
+                if v > 25 && v < 235 {
+                    smoothed += 1;
+                }
+            }
+        }
+        assert!(smoothed >= 10, "expected FXAA to smooth diagonal edge, got {} pixels", smoothed);
     }
 }

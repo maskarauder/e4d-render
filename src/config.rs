@@ -196,7 +196,7 @@ impl Default for RouteRenderDefaults {
             pitch_deg: 36.0,
             distance_tiles: 13.0,
             orbit_deg_per_sec: 12.0,
-            crf: 24,
+            crf: 20,
             preset: "veryfast".into(),
             show_hud: true,
             enable_audio: true,

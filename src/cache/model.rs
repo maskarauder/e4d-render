@@ -61,6 +61,8 @@ pub struct LitModel {
     pub vx: Vec<f32>,
     pub vy: Vec<f32>,
     pub vz: Vec<f32>,
+    /// Pre-normalized smooth per-vertex normals in model space (used for smooth 117 HD shading).
+    pub vn: Vec<[f32; 3]>,
     pub faces: Vec<LitFace>,
     /// Origin-centered bounding sphere radius (invariant under arbitrary 3D rotation).
     pub radius: f32,
@@ -109,6 +111,8 @@ pub struct LitFace {
     pub uv1: [f32; 2],
     pub uv2: [f32; 2],
     pub uv3: [f32; 2],
+    /// True when the OSRS face render type requests flat per-face shading (`rtype == 1` or shadow face).
+    pub flat: bool,
 }
 
 impl ModelData {
@@ -787,6 +791,7 @@ impl ModelData {
                 uv1,
                 uv2,
                 uv3,
+                flat: rtype != 0,
             });
             orig_faces.push(i);
         }
@@ -794,6 +799,19 @@ impl ModelData {
         let vx: Vec<f32> = self.vx.iter().map(|&v| v as f32).collect();
         let vy: Vec<f32> = self.vy.iter().map(|&v| v as f32).collect();
         let vz: Vec<f32> = self.vz.iter().map(|&v| v as f32).collect();
+        let vn: Vec<[f32; 3]> = (0..vc)
+            .map(|vi| {
+                let nx = vnx[vi] as f32;
+                let ny = vny[vi] as f32;
+                let nz = vnz[vi] as f32;
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                if len > 1e-4 {
+                    [nx / len, ny / len, nz / len]
+                } else {
+                    [0.0, -1.0, 0.0]
+                }
+            })
+            .collect();
         let (radius, min_priority, max_priority) =
             compute_lit_model_bounds(&vx, &vy, &vz, &faces);
 
@@ -802,6 +820,7 @@ impl ModelData {
                 vx,
                 vy,
                 vz,
+                vn,
                 faces,
                 radius,
                 min_priority,

@@ -17,7 +17,7 @@ use crate::hud::HudRenderer;
 use crate::raster::{Camera, FrameBuffer, OverlayBadge, WorldTri};
 
 /// Exact OSRS tile-shape lookup tables (from RuneLite `SceneTileModel` / `3d-recorder` `TileGeometry`, BSD 2-Clause).
-const TILE_VERTICES: [&[usize]; 13] = [
+pub(crate) const TILE_VERTICES: [&[usize]; 13] = [
     &[1, 3, 5, 7],
     &[1, 3, 5, 7],
     &[1, 3, 5, 7],
@@ -33,7 +33,7 @@ const TILE_VERTICES: [&[usize]; 13] = [
     &[1, 3, 5, 7, 13, 14],
 ];
 
-const TILE_FACES: [&[usize]; 13] = [
+pub(crate) const TILE_FACES: [&[usize]; 13] = [
     &[0, 1, 2, 3, 0, 0, 1, 3],
     &[1, 1, 2, 3, 1, 0, 1, 3],
     &[0, 1, 2, 3, 1, 0, 1, 3],
@@ -49,7 +49,7 @@ const TILE_FACES: [&[usize]; 13] = [
     &[1, 0, 5, 4, 1, 0, 1, 5, 0, 0, 4, 3, 0, 4, 5, 3, 0, 5, 2, 3, 0, 1, 2, 5],
 ];
 
-const TILE_POINTS: [[f32; 2]; 16] = [
+pub(crate) const TILE_POINTS: [[f32; 2]; 16] = [
     [0.0, 0.0],
     [64.0, 0.0],
     [128.0, 0.0],
@@ -483,11 +483,11 @@ impl<'a> SceneRenderer<'a> {
                     if let Some(tp) = assets.texture_pixels(tid as u32) {
                         stex.insert(
                             tid,
-                            Arc::new(TexturePixels {
-                                pixels: tint_seasonal_foliage_texture(&tp.pixels, &sgfx),
-                                anim_direction: tp.anim_direction,
-                                anim_speed: tp.anim_speed,
-                            }),
+                            Arc::new(TexturePixels::from_rgba_128(
+                                tint_seasonal_foliage_texture(&tp.pixels, &sgfx),
+                                tp.anim_direction,
+                                tp.anim_speed,
+                            )),
                         );
                     }
                 }
@@ -501,7 +501,7 @@ impl<'a> SceneRenderer<'a> {
         let default_fog_end = scene_graphics.first().map(|g| g.fog_end).unwrap_or(5800.0);
 
         let hud = if show_hud {
-            HudRenderer::build(rec, &palette)
+            HudRenderer::build(rec, &palette, Some(assets))
         } else {
             HudRenderer::empty()
         };
@@ -1819,7 +1819,8 @@ impl<'a> SceneRenderer<'a> {
             fb.draw_world_tri_transparent_tex(&cam, tri, tex_ref, fog_start, fog_end);
         }
 
-        // 5b. 117 HD / GPU color grading & dithering (applied to 3D world BEFORE crisp 2D overlays & HUD)
+        // 5b. 3D-only FXAA + 117 HD / GPU color grading & dithering (applied to 3D world BEFORE crisp 2D overlays & HUD)
+        fb.apply_fxaa();
         fb.apply_post_processing(scene_gfx.post);
 
         // 6. 2D Overlays: Authentic OSRS Overhead Prayer / PK Icons (Index 8 groups 440/439)
@@ -3151,6 +3152,11 @@ fn submit_lit_model_full(
     view_buf.clear();
     vert_buf.reserve(vc);
     view_buf.reserve(vc);
+    let mut vn_buf: Vec<[f32; 3]> = if lighting.is_some() {
+        Vec::with_capacity(vc)
+    } else {
+        Vec::new()
+    };
 
     if ori == 0 && !has_pitch {
         if let Some(wy_arr) = prebaked_world_y {
@@ -3174,6 +3180,9 @@ fn submit_lit_model_full(
                 vert_buf.push(w);
                 view_buf.push(cam.world_to_view(w));
             }
+        }
+        if lighting.is_some() {
+            vn_buf.extend_from_slice(&lit.vn[..vc]);
         }
     } else {
         let (sin_o, cos_o) = if ori == 0 {
@@ -3210,6 +3219,22 @@ fn submit_lit_model_full(
             let w = [rx + wx, world_y, rz + wz];
             vert_buf.push(w);
             view_buf.push(cam.world_to_view(w));
+
+            if lighting.is_some() {
+                let [nx0, mut ny0, mut nz0] = lit.vn[vi];
+                if has_pitch {
+                    let ny = ny0 * cos_p - nz0 * sin_p;
+                    let nz = ny0 * sin_p + nz0 * cos_p;
+                    ny0 = ny;
+                    nz0 = nz;
+                }
+                let (rnx, rnz) = if ori == 0 {
+                    (nx0, nz0)
+                } else {
+                    (nx0 * cos_o + nz0 * sin_o, nz0 * cos_o - nx0 * sin_o)
+                };
+                vn_buf.push([rnx, ny0, rnz]);
+            }
         }
     }
 
@@ -3242,6 +3267,7 @@ fn submit_lit_model_full(
             uv1,
             uv2,
             uv3,
+            flat,
         } in &lit.faces
         {
             if alpha == 255 || (layered && priority != pass_prio) {
@@ -3260,18 +3286,23 @@ fn submit_lit_model_full(
             let v1 = vert_buf[i2];
             let v2 = vert_buf[i3];
             let (sc0, sc1, sc2) = if let Some(light) = lighting {
-                let n = tri_world_normal(v0, v1, v2);
+                let (n0, n1, n2) = if flat {
+                    let n = tri_world_normal(v0, v1, v2);
+                    (n, n, n)
+                } else {
+                    (vn_buf[i1], vn_buf[i2], vn_buf[i3])
+                };
                 if tex_id >= 0 {
                     (
-                        light.shade_texture_rgb(c1[0], n),
-                        light.shade_texture_rgb(c2[0], n),
-                        light.shade_texture_rgb(c3[0], n),
+                        light.shade_texture_rgb(c1[0], n0),
+                        light.shade_texture_rgb(c2[0], n1),
+                        light.shade_texture_rgb(c3[0], n2),
                     )
                 } else {
                     (
-                        light.shade_srgb(c1, n),
-                        light.shade_srgb(c2, n),
-                        light.shade_srgb(c3, n),
+                        light.shade_srgb(c1, n0),
+                        light.shade_srgb(c2, n1),
+                        light.shade_srgb(c3, n2),
                     )
                 }
             } else {
@@ -3367,39 +3398,83 @@ fn shade_lit_model_in_place(lit: &mut LitModel, light: &SceneLighting) {
         if f.alpha == 255 {
             continue;
         }
-        let v0 = [lit.vx[f.i1], lit.vy[f.i1], lit.vz[f.i1]];
-        let v1 = [lit.vx[f.i2], lit.vy[f.i2], lit.vz[f.i2]];
-        let v2 = [lit.vx[f.i3], lit.vy[f.i3], lit.vz[f.i3]];
-        let n = tri_world_normal(v0, v1, v2);
-        if f.tex_id >= 0 {
-            f.c1 = light.shade_texture_rgb(f.c1[0], n);
-            f.c2 = light.shade_texture_rgb(f.c2[0], n);
-            f.c3 = light.shade_texture_rgb(f.c3[0], n);
+        let (n0, n1, n2) = if f.flat {
+            let v0 = [lit.vx[f.i1], lit.vy[f.i1], lit.vz[f.i1]];
+            let v1 = [lit.vx[f.i2], lit.vy[f.i2], lit.vz[f.i2]];
+            let v2 = [lit.vx[f.i3], lit.vy[f.i3], lit.vz[f.i3]];
+            let n = tri_world_normal(v0, v1, v2);
+            (n, n, n)
         } else {
-            f.c1 = light.shade_srgb(f.c1, n);
-            f.c2 = light.shade_srgb(f.c2, n);
-            f.c3 = light.shade_srgb(f.c3, n);
+            (lit.vn[f.i1], lit.vn[f.i2], lit.vn[f.i3])
+        };
+        if f.tex_id >= 0 {
+            f.c1 = light.shade_texture_rgb(f.c1[0], n0);
+            f.c2 = light.shade_texture_rgb(f.c2[0], n1);
+            f.c3 = light.shade_texture_rgb(f.c3[0], n2);
+        } else {
+            f.c1 = light.shade_srgb(f.c1, n0);
+            f.c2 = light.shade_srgb(f.c2, n1);
+            f.c3 = light.shade_srgb(f.c3, n2);
         }
     }
 }
 
-fn shade_terrain_tri(tri: &mut WorldTri, lighting: Option<&SceneLighting>) {
+/// Smooth upward (`-Y`) vertex normal at terrain grid corner `(gx, gy, phys_plane)` via central
+/// finite differences, ignoring vertical story jumps (`> 192` units, e.g. bridge ramps bordering upper floors).
+fn smooth_terrain_normal(terrain: &TerrainData, gx: i32, gy: i32, phys_plane: i32) -> [f32; 3] {
+    let hc = terrain.physical_corner_height(gx, gy, phys_plane);
+    let sample = |x: i32, y: i32| -> Option<f32> {
+        let &h = terrain.heights.get(&(x, y, phys_plane))?;
+        let hf = h as f32;
+        ((hf - hc).abs() <= 192.0).then_some(hf)
+    };
+    let dh_dx = match (sample(gx - 1, gy), sample(gx + 1, gy)) {
+        (Some(w), Some(e)) => (e - w) * (1.0 / 256.0),
+        (None, Some(e)) => (e - hc) * (1.0 / 128.0),
+        (Some(w), None) => (hc - w) * (1.0 / 128.0),
+        (None, None) => 0.0,
+    };
+    let dh_dz = match (sample(gx, gy - 1), sample(gx, gy + 1)) {
+        (Some(s), Some(n)) => (n - s) * (1.0 / 256.0),
+        (None, Some(n)) => (n - hc) * (1.0 / 128.0),
+        (Some(s), None) => (hc - s) * (1.0 / 128.0),
+        (None, None) => 0.0,
+    };
+    let len = (dh_dx * dh_dx + 1.0 + dh_dz * dh_dz).sqrt();
+    [dh_dx / len, -1.0 / len, dh_dz / len]
+}
+
+#[inline]
+fn normalize_avg_normal(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let nx = a[0] + b[0];
+    let ny = a[1] + b[1];
+    let nz = a[2] + b[2];
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if len > 1e-4 {
+        [nx / len, ny / len, nz / len]
+    } else {
+        [0.0, -1.0, 0.0]
+    }
+}
+
+fn shade_terrain_tri_verts(
+    tri: &mut WorldTri,
+    n0: [f32; 3],
+    n1: [f32; 3],
+    n2: [f32; 3],
+    lighting: Option<&SceneLighting>,
+) {
     let Some(light) = lighting else {
         return;
     };
-    let mut n = tri_world_normal(tri.v0, tri.v1, tri.v2);
-    // Terrain tiles always face upward (`-Y` in OSRS).
-    if n[1] > 0.0 {
-        n = [-n[0], -n[1], -n[2]];
-    }
     if tri.tex_id >= 0 {
-        tri.c0 = light.shade_texture_rgb(tri.c0[0], n);
-        tri.c1 = light.shade_texture_rgb(tri.c1[0], n);
-        tri.c2 = light.shade_texture_rgb(tri.c2[0], n);
+        tri.c0 = light.shade_texture_rgb(tri.c0[0], n0);
+        tri.c1 = light.shade_texture_rgb(tri.c1[0], n1);
+        tri.c2 = light.shade_texture_rgb(tri.c2[0], n2);
     } else {
-        tri.c0 = light.shade_srgb(tri.c0, n);
-        tri.c1 = light.shade_srgb(tri.c1, n);
-        tri.c2 = light.shade_srgb(tri.c2, n);
+        tri.c0 = light.shade_srgb(tri.c0, n0);
+        tri.c1 = light.shade_srgb(tri.c1, n1);
+        tri.c2 = light.shade_srgb(tri.c2, n2);
     }
 }
 
@@ -3490,6 +3565,16 @@ fn build_terrain_mesh(
             }
         }
         let corners = [h_sw, h_se, h_ne, h_nw];
+        let corner_normals = if scene_gfx.lighting.is_some() {
+            [
+                smooth_terrain_normal(terrain, wx, wy, phys_plane),
+                smooth_terrain_normal(terrain, wx + 1, wy, phys_plane),
+                smooth_terrain_normal(terrain, wx + 1, wy + 1, phys_plane),
+                smooth_terrain_normal(terrain, wx, wy + 1, phys_plane),
+            ]
+        } else {
+            [[0.0, -1.0, 0.0]; 4]
+        };
 
         let bx = (wx as f32) * 128.0;
         let bz = (wy as f32) * 128.0;
@@ -3497,6 +3582,7 @@ fn build_terrain_mesh(
         emit_tile_tris(
             entry,
             corners,
+            corner_normals,
             |lx, lz, h| [bx + lx, h, bz + lz],
             palette,
             assets,
@@ -3571,6 +3657,7 @@ fn build_boat_floor_tris(
         emit_tile_tris(
             entry,
             corners,
+            [[0.0, -1.0, 0.0]; 4],
             |ox, oz, h| {
                 let (wx_tile, wy_tile) =
                     placement.local_to_world(lx as f64 + ox as f64 / 128.0, ly as f64 + oz as f64 / 128.0);
@@ -3585,9 +3672,11 @@ fn build_boat_floor_tris(
     tris
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_tile_tris<F>(
     entry: &TileEntry,
     corners: [f32; 4],
+    corner_normals: [[f32; 3]; 4],
     mut place_vert: F,
     palette: &[[u8; 3]],
     assets: &AssetStore,
@@ -3598,6 +3687,7 @@ fn emit_tile_tris<F>(
 {
     let lighting = scene_gfx.and_then(|g| g.lighting.as_ref());
     let [h_sw, h_se, h_ne, h_nw] = corners;
+    let [n_sw, n_se, n_ne, n_nw] = corner_normals;
     match entry {
         TileEntry::Paint {
             sw,
@@ -3650,7 +3740,7 @@ fn emit_tile_tris<F>(
                 uv1: [1.0, 0.0],
                 uv2: [1.0, 1.0],
             };
-            shade_terrain_tri(&mut t1, lighting);
+            shade_terrain_tri_verts(&mut t1, n_sw, n_se, n_ne, lighting);
             tris.push(t1);
             let mut t2 = WorldTri {
                 v0: v_sw,
@@ -3665,7 +3755,7 @@ fn emit_tile_tris<F>(
                 uv1: [1.0, 1.0],
                 uv2: [0.0, 1.0],
             };
-            shade_terrain_tri(&mut t2, lighting);
+            shade_terrain_tri_verts(&mut t2, n_sw, n_ne, n_nw, lighting);
             tris.push(t2);
         }
         TileEntry::Shaped {
@@ -3679,6 +3769,7 @@ fn emit_tile_tris<F>(
             let rot = *rotation & 3;
             let v_defs = TILE_VERTICES[*shape];
             let mut verts: Vec<[f32; 3]> = Vec::with_capacity(v_defs.len());
+            let mut vnorms: Vec<[f32; 3]> = Vec::with_capacity(v_defs.len());
             let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(v_defs.len());
             for &raw_p in v_defs {
                 let mut p = raw_p;
@@ -3699,8 +3790,14 @@ fn emit_tile_tris<F>(
                 let interp = (p <= 8 && (p & 1) == 0) || (p > 8 && p <= 12);
                 let corner_b = if interp { (corner_a + 1) & 3 } else { corner_a };
                 let h = 0.5 * (corners[corner_a & 3] + corners[corner_b & 3]);
+                let vn = if interp {
+                    normalize_avg_normal(corner_normals[corner_a & 3], corner_normals[corner_b & 3])
+                } else {
+                    corner_normals[corner_a & 3]
+                };
                 let pt = TILE_POINTS[(p - 1) & 15];
                 verts.push(place_vert(pt[0], pt[1], h));
+                vnorms.push(vn);
                 uvs.push([pt[0] / 128.0, pt[1] / 128.0]);
             }
 
@@ -3753,7 +3850,7 @@ fn emit_tile_tris<F>(
                         uv1: uvs[i1],
                         uv2: uvs[i2],
                     };
-                    shade_terrain_tri(&mut tri, lighting);
+                    shade_terrain_tri_verts(&mut tri, vnorms[i0], vnorms[i1], vnorms[i2], lighting);
                     tris.push(tri);
                 }
             }

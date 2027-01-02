@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::defs::{OsrsFont, SpriteFrame};
-use crate::cache::model::trig_tables;
+use crate::cache::model::{trig_tables, LitFace, LitModel};
 use crate::cache::AssetStore;
 use crate::e4d::{Recording, TileEntry, WidgetCompPatch, WidgetEvent};
 use crate::raster::{Camera, FrameBuffer, WorldTri};
@@ -28,6 +28,10 @@ pub struct WidgetComp {
     pub align: [u8; 3],
     pub shadow: bool,
     pub item: Option<(u32, i32, u8)>,
+    pub model: Option<(i32, u8)>,
+    pub model_zoom: i32,
+    pub model_rot: [i32; 3],
+    pub model_anim: i32,
     pub scroll: [i32; 2],
 }
 
@@ -51,6 +55,10 @@ impl Default for WidgetComp {
             align: [0, 0, 0],
             shadow: false,
             item: None,
+            model: None,
+            model_zoom: 512,
+            model_rot: [0, 0, 0],
+            model_anim: -1,
             scroll: [0, 0],
         }
     }
@@ -102,6 +110,18 @@ impl WidgetComp {
         }
         if let Some(v) = p.item {
             self.item = Some(v);
+        }
+        if let Some(v) = p.model {
+            self.model = Some(v);
+        }
+        if let Some(v) = p.model_zoom {
+            self.model_zoom = v;
+        }
+        if let Some(v) = p.model_rot {
+            self.model_rot = v;
+        }
+        if let Some(v) = p.model_anim {
+            self.model_anim = v;
         }
         if let Some(v) = p.scroll {
             self.scroll = v;
@@ -190,31 +210,211 @@ pub struct HudClickLayout {
 }
 
 type ItemIconCache = Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>;
+/// Memoized lit 3D models for `type == 6` widgets (`(kind, id)` where `1` = raw Index 7 model, `4` = ItemDef).
+type WidgetModelCache = Mutex<HashMap<(u8, u32), Option<Arc<LitModel>>>>;
 
-/// Compact pre-baked minimap tile-color grid for a single `(scene, logical_plane)`.
-/// Eliminates ~35,000 HashMap lookups per frame during `draw_minimap_circle`.
+/// Map function icon (bank `$`, fishing, water, tree, dungeon, quest, etc.) stamped upright on the minimap.
+struct MinimapIcon {
+    tile_x: f32,
+    tile_y: f32,
+    sprite_id: u32,
+}
+
+/// Pre-baked 4x4 px/tile OSRS minimap canvas for a single `(scene, logical_plane)` containing:
+/// - Curved `Shaped` & smooth `Paint` terrain tiles with true `TextureDef.average_hsl` water/surface colors
+/// - Crisp 1px white building walls/fences and red doors/gates
+/// - Official OSRS `mapscene` pixel-art trees, bushes, rocks, and bridges
+/// - Deduplicated `WorldMapElement` (`map_area_id`) circular icon placements
 struct MinimapPlaneGrid {
     min_x: i32,
-    min_y: i32,
-    width: usize,
-    height: usize,
-    colors: Vec<[u8; 3]>,
+    max_y: i32,
+    px_w: usize,
+    px_h: usize,
+    pixels: Vec<[u8; 3]>,
+    icons: Vec<MinimapIcon>,
 }
 
 impl MinimapPlaneGrid {
     #[inline]
-    fn get(&self, tx: i32, ty: i32) -> [u8; 3] {
-        let ox = tx - self.min_x;
-        let oy = ty - self.min_y;
-        if ox >= 0 && oy >= 0 && (ox as usize) < self.width && (oy as usize) < self.height {
-            self.colors[(oy as usize) * self.width + (ox as usize)]
+    fn get_subpixel(&self, wx: f32, wy: f32) -> [u8; 3] {
+        let gx = ((wx - self.min_x as f32) * 4.0).floor() as i32;
+        let gy = ((self.max_y as f32 + 1.0 - wy) * 4.0).floor() as i32;
+        if gx >= 0 && gy >= 0 && (gx as usize) < self.px_w && (gy as usize) < self.px_h {
+            self.pixels[(gy as usize) * self.px_w + (gx as usize)]
         } else {
             [18, 16, 18]
         }
     }
+
+    #[inline]
+    fn set_px(&mut self, gx: i32, gy: i32, col: [u8; 3]) {
+        if gx >= 0 && gy >= 0 && (gx as usize) < self.px_w && (gy as usize) < self.px_h {
+            self.pixels[(gy as usize) * self.px_w + (gx as usize)] = col;
+        }
+    }
+
+    fn blit_sprite(&mut self, dst_x: i32, dst_y: i32, sp: &SpriteFrame) {
+        if sp.width == 0 || sp.height == 0 {
+            return;
+        }
+        for sy in 0..sp.height {
+            let py = dst_y + sp.offset_y as i32 + sy as i32;
+            if py < 0 || py >= self.px_h as i32 {
+                continue;
+            }
+            let srow = sy * sp.width;
+            let drow = (py as usize) * self.px_w;
+            for sx in 0..sp.width {
+                let px = dst_x + sp.offset_x as i32 + sx as i32;
+                if px < 0 || px >= self.px_w as i32 {
+                    continue;
+                }
+                let [r, g, b, a] = sp.rgba[srow + sx];
+                if a >= 128 {
+                    self.pixels[drow + px as usize] = [r, g, b];
+                } else if a > 0 {
+                    let dst = &mut self.pixels[drow + px as usize];
+                    let au = a as u32;
+                    let ia = 255 - au;
+                    dst[0] = ((r as u32 * au + dst[0] as u32 * ia) / 255) as u8;
+                    dst[1] = ((g as u32 * au + dst[1] as u32 * ia) / 255) as u8;
+                    dst[2] = ((b as u32 * au + dst[2] as u32 * ia) / 255) as u8;
+                }
+            }
+        }
+    }
 }
 
-fn build_minimap_grids(rec: &Recording, palette: &[[u8; 3]]) -> Vec<Option<[MinimapPlaneGrid; 4]>> {
+#[inline]
+fn resolve_minimap_tile_rgb(
+    hsl: i32,
+    tex: i32,
+    palette: &[[u8; 3]],
+    assets: Option<&AssetStore>,
+) -> Option<[u8; 3]> {
+    if hsl == 12345678 {
+        return None;
+    }
+    if tex >= 0 {
+        if let Some(base_hsl) = assets.and_then(|a| a.texture(tex as u32)).map(|t| t.average_hsl) {
+            let tile_lum = (hsl & 127).clamp(2, 126);
+            let base_lum = (base_hsl as i32) & 127;
+            let shaded_lum = ((base_lum * (tile_lum + 32)) >> 7).clamp(2, 126);
+            let final_hsl = ((base_hsl as usize) & 0xFF80) + shaded_lum as usize;
+            return Some(palette[final_hsl & 0xFFFF]);
+        }
+    }
+    Some(palette[(hsl as usize) & 0xFFFF])
+}
+
+#[inline]
+fn tri_barycentric_2d(pt: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f32; 3]> {
+    let denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if denom.abs() < 1e-4 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    let w0 = ((b[1] - c[1]) * (pt[0] - c[0]) + (c[0] - b[0]) * (pt[1] - c[1])) * inv;
+    let w1 = ((c[1] - a[1]) * (pt[0] - c[0]) + (a[0] - c[0]) * (pt[1] - c[1])) * inv;
+    let w2 = 1.0 - w0 - w1;
+    if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+        Some([w0.max(0.0), w1.max(0.0), w2.max(0.0)])
+    } else {
+        None
+    }
+}
+
+fn draw_minimap_wall(
+    grid: &mut MinimapPlaneGrid,
+    gx: i32,
+    gy: i32,
+    obj_type: i32,
+    rot: i32,
+    col: [u8; 3],
+) {
+    let r = rot & 3;
+    // Straight wall (type 0) & first arm of L-corner (type 2)
+    if obj_type == 0 || obj_type == 2 {
+        match r {
+            0 => {
+                for i in 0..4 {
+                    grid.set_px(gx, gy + i, col);
+                }
+            }
+            1 => {
+                for i in 0..4 {
+                    grid.set_px(gx + i, gy, col);
+                }
+            }
+            2 => {
+                for i in 0..4 {
+                    grid.set_px(gx + 3, gy + i, col);
+                }
+            }
+            _ => {
+                for i in 0..4 {
+                    grid.set_px(gx + i, gy + 3, col);
+                }
+            }
+        }
+    }
+    // Second arm of L-corner (type 2)
+    if obj_type == 2 {
+        match r {
+            0 => {
+                for i in 0..4 {
+                    grid.set_px(gx + i, gy, col);
+                }
+            }
+            1 => {
+                for i in 0..4 {
+                    grid.set_px(gx + 3, gy + i, col);
+                }
+            }
+            2 => {
+                for i in 0..4 {
+                    grid.set_px(gx + i, gy + 3, col);
+                }
+            }
+            _ => {
+                for i in 0..4 {
+                    grid.set_px(gx, gy + i, col);
+                }
+            }
+        }
+    }
+    // Single corner pillar (type 3)
+    if obj_type == 3 {
+        match r {
+            0 => grid.set_px(gx, gy, col),
+            1 => grid.set_px(gx + 3, gy, col),
+            2 => grid.set_px(gx + 3, gy + 3, col),
+            _ => grid.set_px(gx, gy + 3, col),
+        }
+    }
+    // Diagonal wall (type 9)
+    if obj_type == 9 {
+        if r == 1 || r == 3 {
+            for i in 0..4 {
+                grid.set_px(gx + i, gy + i, col);
+            }
+        } else {
+            for i in 0..4 {
+                grid.set_px(gx + i, gy + 3 - i, col);
+            }
+        }
+    }
+}
+
+fn build_minimap_grids(
+    rec: &Recording,
+    palette: &[[u8; 3]],
+    assets: Option<&AssetStore>,
+) -> Vec<Option<[MinimapPlaneGrid; 4]>> {
+    use crate::scene::{TILE_FACES, TILE_POINTS, TILE_VERTICES};
+
+    let mapscene_sprites = assets.and_then(|a| a.sprites_by_name("mapscene", 317));
+
     rec.scenes
         .iter()
         .map(|scene| {
@@ -231,47 +431,245 @@ fn build_minimap_grids(rec: &Recording, palette: &[[u8; 3]]) -> Vec<Option<[Mini
                 min_y = min_y.min(ty);
                 max_y = max_y.max(ty);
             }
-            let width = (max_x as i64 - min_x as i64 + 1) as usize;
-            let height = (max_y as i64 - min_y as i64 + 1) as usize;
-            if width == 0 || height == 0 || width > 512 || height > 512 {
+            let tiles_w = (max_x as i64 - min_x as i64 + 1) as usize;
+            let tiles_h = (max_y as i64 - min_y as i64 + 1) as usize;
+            if tiles_w == 0 || tiles_h == 0 || tiles_w > 512 || tiles_h > 512 {
                 return None;
             }
-            let grids: [MinimapPlaneGrid; 4] = std::array::from_fn(|p| {
-                let pplane = p as i32;
-                let mut colors = vec![[18, 16, 18]; width * height];
-                for oy in 0..height {
-                    let ty = min_y + oy as i32;
-                    let row = oy * width;
-                    for ox in 0..width {
-                        let tx = min_x + ox as i32;
-                        let phys = scene.terrain.tile_plane(tx, ty, pplane);
-                        let tile = scene
-                            .terrain
-                            .tiles
-                            .get(&(tx, ty, phys))
-                            .or_else(|| scene.terrain.tiles.get(&(tx, ty, pplane)));
-                        let col = match tile {
-                            Some(TileEntry::Paint { sw, .. }) if *sw != 12345678 => {
-                                palette[(*sw as usize) & 0xFFFF]
-                            }
-                            Some(TileEntry::Shaped { faces, .. }) => faces
-                                .first()
-                                .filter(|f| f.0 != 12345678)
-                                .map(|f| palette[(f.0 as usize) & 0xFFFF])
-                                .unwrap_or([22, 20, 22]),
-                            _ => [18, 16, 18],
+            let px_w = tiles_w * 4;
+            let px_h = tiles_h * 4;
+
+            let mut grids: [MinimapPlaneGrid; 4] = std::array::from_fn(|_| MinimapPlaneGrid {
+                min_x,
+                max_y,
+                px_w,
+                px_h,
+                pixels: vec![[18, 16, 18]; px_w * px_h],
+                icons: Vec::new(),
+            });
+
+            // Pass 1: Terrain tiles sorted by `(phys_plane, tx, ty)` so bridge water renders beneath bridge decks.
+            let mut ordered_keys: Vec<(i32, i32, i32)> =
+                scene.terrain.tiles.keys().copied().collect();
+            ordered_keys.sort_unstable_by_key(|&(tx, ty, p)| (p, tx, ty));
+
+            for (tx, ty, phys_plane) in ordered_keys {
+                let Some(entry) = scene.terrain.tiles.get(&(tx, ty, phys_plane)) else {
+                    continue;
+                };
+                let is_bridge = scene.terrain.is_bridge(tx, ty);
+                let logical_plane = if phys_plane > 0 && is_bridge {
+                    phys_plane - 1
+                } else {
+                    phys_plane
+                };
+                let p_idx = logical_plane.clamp(0, 3) as usize;
+                let base_gx = (tx - min_x) * 4;
+                let base_gy = (max_y - ty) * 4;
+                let grid = &mut grids[p_idx];
+
+                match entry {
+                    TileEntry::Paint {
+                        sw,
+                        se,
+                        ne,
+                        nw,
+                        texture,
+                    } => {
+                        let Some(c_sw) = resolve_minimap_tile_rgb(*sw, *texture, palette, assets)
+                        else {
+                            continue;
                         };
-                        colors[row + ox] = col;
+                        let c_se = resolve_minimap_tile_rgb(*se, *texture, palette, assets)
+                            .unwrap_or(c_sw);
+                        let c_ne = resolve_minimap_tile_rgb(*ne, *texture, palette, assets)
+                            .unwrap_or(c_sw);
+                        let c_nw = resolve_minimap_tile_rgb(*nw, *texture, palette, assets)
+                            .unwrap_or(c_sw);
+                        for sy in 0..4i32 {
+                            let v = (3.5 - sy as f32) * 0.25;
+                            for sx in 0..4i32 {
+                                let u = (sx as f32 + 0.5) * 0.25;
+                                let mut col = [0u8; 3];
+                                for c in 0..3 {
+                                    let b0 = c_sw[c] as f32 + (c_se[c] as f32 - c_sw[c] as f32) * u;
+                                    let b1 = c_nw[c] as f32 + (c_ne[c] as f32 - c_nw[c] as f32) * u;
+                                    col[c] = (b0 + (b1 - b0) * v).round().clamp(0.0, 255.0) as u8;
+                                }
+                                grid.set_px(base_gx + sx, base_gy + sy, col);
+                            }
+                        }
+                    }
+                    TileEntry::Shaped {
+                        shape,
+                        rotation,
+                        faces,
+                    } => {
+                        if *shape >= TILE_VERTICES.len() {
+                            continue;
+                        }
+                        let rot = *rotation & 3;
+                        let v_defs = TILE_VERTICES[*shape];
+                        let mut verts = Vec::with_capacity(v_defs.len());
+                        for &raw_p in v_defs {
+                            let mut p = raw_p;
+                            if p <= 8 && (p & 1) == 0 {
+                                p = (((p as i32 - 2 * rot as i32 - 1) & 7) + 1) as usize;
+                            } else if p > 8 && p <= 12 {
+                                p = (((p as i32 - 9 - rot as i32) & 3) + 9) as usize;
+                            } else if p > 12 {
+                                p = (((p as i32 - 13 - rot as i32) & 3) + 13) as usize;
+                            }
+                            verts.push(TILE_POINTS[(p - 1) & 15]);
+                        }
+                        let f_defs = TILE_FACES[*shape];
+                        let face_count = (f_defs.len() / 4).min(faces.len());
+                        let map_idx = |raw: usize| -> usize {
+                            if raw < 4 {
+                                ((raw as i32 - rot as i32) & 3) as usize
+                            } else {
+                                raw
+                            }
+                        };
+                        let mut tris = Vec::with_capacity(face_count);
+                        for fi in 0..face_count {
+                            let (ca, cb, cc, tex) = faces[fi];
+                            let Some(c0) = resolve_minimap_tile_rgb(ca, tex, palette, assets)
+                            else {
+                                continue;
+                            };
+                            let c1 =
+                                resolve_minimap_tile_rgb(cb, tex, palette, assets).unwrap_or(c0);
+                            let c2 =
+                                resolve_minimap_tile_rgb(cc, tex, palette, assets).unwrap_or(c0);
+                            let i0 = map_idx(f_defs[fi * 4 + 1]);
+                            let i1 = map_idx(f_defs[fi * 4 + 2]);
+                            let i2 = map_idx(f_defs[fi * 4 + 3]);
+                            if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
+                                tris.push((verts[i0], verts[i1], verts[i2], c0, c1, c2));
+                            }
+                        }
+                        if tris.is_empty() {
+                            continue;
+                        }
+                        for sy in 0..4i32 {
+                            let pz = (3.5 - sy as f32) * 32.0;
+                            for sx in 0..4i32 {
+                                let px = (sx as f32 + 0.5) * 32.0;
+                                let pt = [px, pz];
+                                for &(a, b, c, c0, c1, c2) in &tris {
+                                    if let Some([w0, w1, w2]) = tri_barycentric_2d(pt, a, b, c) {
+                                        let col = [
+                                            (c0[0] as f32 * w0
+                                                + c1[0] as f32 * w1
+                                                + c2[0] as f32 * w2)
+                                                .round()
+                                                .clamp(0.0, 255.0)
+                                                as u8,
+                                            (c0[1] as f32 * w0
+                                                + c1[1] as f32 * w1
+                                                + c2[1] as f32 * w2)
+                                                .round()
+                                                .clamp(0.0, 255.0)
+                                                as u8,
+                                            (c0[2] as f32 * w0
+                                                + c1[2] as f32 * w1
+                                                + c2[2] as f32 * w2)
+                                                .round()
+                                                .clamp(0.0, 255.0)
+                                                as u8,
+                                        ];
+                                        grid.set_px(base_gx + sx, base_gy + sy, col);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                MinimapPlaneGrid {
-                    min_x,
-                    min_y,
-                    width,
-                    height,
-                    colors,
+            }
+
+            // Pass 2: Baseline scenery walls/doors, `mapscene` trees/bushes/rocks, and `map_area_id` icons.
+            if let Some(assets_ref) = assets {
+                // Draw walls first, then `mapscene` sprites on top so trees/fences layer cleanly like OSRS.
+                let mut mapscene_draws: Vec<(usize, i32, i32, usize)> = Vec::new();
+                let mut seen_icons: [HashSet<(u32, i32, i32)>; 4] = Default::default();
+
+                for track in scene.objects.values() {
+                    let Some(ev) = track.iter().find(|e| e.present) else {
+                        continue;
+                    };
+                    if ev.x < min_x || ev.x > max_x || ev.y < min_y || ev.y > max_y {
+                        continue;
+                    }
+                    let Some(def) = assets_ref.object(ev.id) else {
+                        continue;
+                    };
+                    let is_bridge = scene.terrain.is_bridge(ev.x, ev.y);
+                    let logical_plane = if ev.plane > 0 && is_bridge {
+                        ev.plane - 1
+                    } else {
+                        ev.plane
+                    };
+                    let p_idx = logical_plane.clamp(0, 3) as usize;
+                    let gx = (ev.x - min_x) * 4;
+                    let gy = (max_y - ev.y) * 4;
+
+                    let (foot_x, foot_y) = if (ev.orientation & 1) == 1 {
+                        (def.size_y.max(1), def.size_x.max(1))
+                    } else {
+                        (def.size_x.max(1), def.size_y.max(1))
+                    };
+
+                    if def.map_scene_id >= 0 {
+                        let cx_px = gx + (foot_x * 4) / 2;
+                        let cy_px = gy + 4 - (foot_y * 4) / 2;
+                        mapscene_draws.push((p_idx, cx_px, cy_px, def.map_scene_id as usize));
+                    } else if matches!(ev.obj_type, 0 | 1 | 2 | 3 | 9) && def.interact_type != 0 {
+                        let col = if def.wall_or_door != 0 {
+                            [238, 0, 0]
+                        } else {
+                            [238, 238, 238]
+                        };
+                        draw_minimap_wall(
+                            &mut grids[p_idx],
+                            gx,
+                            gy,
+                            ev.obj_type,
+                            ev.orientation,
+                            col,
+                        );
+                    }
+
+                    if def.map_area_id >= 0 {
+                        if let Some(area) = assets_ref.area(def.map_area_id as u32) {
+                            if area.draw_on_minimap && area.sprite_id >= 0 {
+                                let sid = area.sprite_id as u32;
+                                if seen_icons[p_idx].insert((sid, ev.x, ev.y)) {
+                                    grids[p_idx].icons.push(MinimapIcon {
+                                        tile_x: ev.x as f32 + foot_x as f32 * 0.5,
+                                        tile_y: ev.y as f32 + foot_y as f32 * 0.5,
+                                        sprite_id: sid,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-            });
+
+                if let Some(ref ms_frames) = mapscene_sprites {
+                    // Deterministic sort so overlapping canopies always draw consistently.
+                    mapscene_draws.sort_unstable_by_key(|&(p, x, y, id)| (p, y, x, id));
+                    for (p_idx, cx_px, cy_px, scene_id) in mapscene_draws {
+                        if let Some(sp) = ms_frames.get(scene_id) {
+                            let w = sp.max_width.max(sp.width) as i32;
+                            let h = sp.max_height.max(sp.height) as i32;
+                            grids[p_idx].blit_sprite(cx_px - w / 2, cy_px - h / 2, sp);
+                        }
+                    }
+                }
+            }
+
             Some(grids)
         })
         .collect()
@@ -311,10 +709,11 @@ pub struct HudRenderer {
     /// Pre-baked per-scene minimap tile colors (`[scene_idx][logical_plane]`).
     minimap_grids: Vec<Option<[MinimapPlaneGrid; 4]>>,
     item_icons: ItemIconCache,
+    widget_models: WidgetModelCache,
 }
 
 impl HudRenderer {
-    pub fn build(rec: &Recording, palette: &[[u8; 3]]) -> Self {
+    pub fn build(rec: &Recording, palette: &[[u8; 3]], assets: Option<&AssetStore>) -> Self {
         let mut snapshots: Vec<(f64, HudState)> = Vec::new();
         let mut comp_tracks: HashMap<(u32, u32, Option<u32>), Vec<CompKeyframe>> = HashMap::new();
         let mut xp_dynamic_children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -325,10 +724,11 @@ impl HudRenderer {
                 xp_dynamic_children,
                 minimap_grids: Vec::new(),
                 item_icons: Mutex::new(HashMap::new()),
+                widget_models: Mutex::new(HashMap::new()),
             };
         }
 
-        let minimap_grids = build_minimap_grids(rec, palette);
+        let minimap_grids = build_minimap_grids(rec, palette, assets);
 
         let mut cur = HudState::default();
         let mut i = 0usize;
@@ -367,6 +767,7 @@ impl HudRenderer {
             xp_dynamic_children,
             minimap_grids,
             item_icons: Mutex::new(HashMap::new()),
+            widget_models: Mutex::new(HashMap::new()),
         }
     }
 
@@ -377,6 +778,7 @@ impl HudRenderer {
             xp_dynamic_children: HashMap::new(),
             minimap_grids: Vec::new(),
             item_icons: Mutex::new(HashMap::new()),
+            widget_models: Mutex::new(HashMap::new()),
         }
     }
 
@@ -393,11 +795,45 @@ impl HudRenderer {
         let mut sprites: HashSet<u32> = HashSet::new();
         let mut fonts: HashSet<u32> = HashSet::new();
         let mut item_ids: HashSet<u32> = HashSet::new();
+        let mut raw_widget_model_ids: HashSet<u32> = HashSet::new();
         sprites.insert(169); // COMPASS rose drawn inside RESIZE_COMPASS_MASK (1179) / FIXED_COMPASS_MASK (1184)
+        sprites.insert(300); // MINIMAP_MARKER_RED_ITEM
+        sprites.insert(317); // MAPSCENE fallback group (trees/rocks/bushes on minimap)
+        sprites.insert(511); // MINIMAP_MARKER_YELLOW_NPC
+        sprites.insert(512); // MINIMAP_MARKER_WHITE_PLAYER
         sprites.insert(494);
         sprites.insert(495);
         fonts.insert(494);
         fonts.insert(495);
+
+        if let Ok(t8) = assets.raw.get_reference_table(8) {
+            if let Some(&gid) = t8.names.get(&crate::cache::js5::js5_name_hash("mapscene")) {
+                sprites.insert(gid);
+            }
+            if let Some(&gid) = t8.names.get(&crate::cache::js5::js5_name_hash("mapdots")) {
+                sprites.insert(gid);
+            }
+        }
+        // Prefetch circular minimap icons (`WorldMapElement` / `AreaDef`) referenced by scene objects.
+        let mut seen_obj_ids: HashSet<u32> = HashSet::new();
+        for scene in &rec.scenes {
+            for track in scene.objects.values() {
+                for ev in track {
+                    if !seen_obj_ids.insert(ev.id) {
+                        continue;
+                    }
+                    if let Some(def) = assets.object(ev.id) {
+                        if def.map_area_id >= 0 {
+                            if let Some(area) = assets.area(def.map_area_id as u32) {
+                                if area.draw_on_minimap && area.sprite_id >= 0 {
+                                    sprites.insert(area.sprite_id as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         for ev in &rec.widget_events {
             if let WidgetEvent::GroupUpdate { comps, .. } = ev {
@@ -416,11 +852,24 @@ impl HudRenderer {
                     if let Some((iid, _, _)) = p.item {
                         item_ids.insert(iid);
                     }
+                    if let Some((mid, mtype)) = p.model {
+                        if mid >= 0 {
+                            match mtype {
+                                1 => {
+                                    raw_widget_model_ids.insert(mid as u32);
+                                }
+                                4 => {
+                                    item_ids.insert(mid as u32);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        let mut model_ids: HashSet<u32> = HashSet::new();
+        let mut model_ids: HashSet<u32> = raw_widget_model_ids.clone();
         for iid in item_ids {
             if let Some(item) = assets.item(iid) {
                 if item.inventory_model >= 0 {
@@ -441,6 +890,23 @@ impl HudRenderer {
             batch.push((7, m));
         }
         assets.raw.prefetch_groups(&batch);
+
+        // Warm any Index 9 textures referenced by 3D HUD widget models (e.g. Quest Complete parchment scroll).
+        let mut tex_ids: HashSet<u32> = HashSet::new();
+        for mid in raw_widget_model_ids {
+            if let Some(md) = assets.model(mid) {
+                if let Some(ref ftex) = md.face_textures {
+                    for &tid in ftex {
+                        if tid >= 0 {
+                            tex_ids.insert(tid as u32);
+                        }
+                    }
+                }
+            }
+        }
+        for tid in tex_ids {
+            let _ = assets.texture_pixels(tid);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -538,6 +1004,7 @@ impl HudRenderer {
             mounted: &mounted,
             scale,
             item_icons: &self.item_icons,
+            widget_models: &self.widget_models,
             click_layout: record_click_layout.then_some(&mut click_layout),
         };
 
@@ -680,6 +1147,7 @@ struct DrawCtx<'a> {
     mounted: &'a HashMap<(u32, u32), Vec<u32>>,
     scale: f32,
     item_icons: &'a ItemIconCache,
+    widget_models: &'a WidgetModelCache,
     click_layout: Option<&'a mut HudClickLayout>,
 }
 
@@ -1300,11 +1768,13 @@ fn draw_resolved_comp(
                     draw_minimap_circle(
                         ctx.fb,
                         ctx.rec,
+                        ctx.assets,
                         ctx.palette,
                         ctx.minimap_grids,
                         ctx.actor_positions,
                         ctx.cam_yaw_2048,
                         ctx.t,
+                        ctx.scale,
                         rect,
                         clip,
                     );
@@ -1384,6 +1854,12 @@ fn draw_resolved_comp(
                 }
             }
         }
+        6 if opacity > 0 => {
+            // 3D widget model (Quest Complete parchment scroll, wax seal, reward item, etc.).
+            // OSRS clips type-6 models to the parent container's `clip` rect while projecting
+            // around the component's own layout box center (`rect.x + rect.w/2, rect.y + rect.h/2`).
+            draw_widget_model_3d(ctx, comp, rect, clip, opacity);
+        }
         9 if opacity > 0 => {
             // Line
             let col = [
@@ -1407,14 +1883,88 @@ fn draw_resolved_comp(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_sprite_in_minimap_circle(
+    fb: &mut FrameBuffer,
+    sp: &SpriteFrame,
+    center_x: f32,
+    center_y: f32,
+    scale: f32,
+    map_cx: f32,
+    map_cy: f32,
+    map_r2: f32,
+    clip: Rect,
+) {
+    if sp.width == 0 || sp.height == 0 {
+        return;
+    }
+    let cw = sp.max_width.max(sp.width) as f32;
+    let ch = sp.max_height.max(sp.height) as f32;
+    let dst_w = (cw * scale).round().max(1.0) as i32;
+    let dst_h = (ch * scale).round().max(1.0) as i32;
+    let dst_x0 = (center_x - dst_w as f32 * 0.5).round() as i32;
+    let dst_y0 = (center_y - dst_h as f32 * 0.5).round() as i32;
+    let bounds = Rect {
+        x: dst_x0,
+        y: dst_y0,
+        w: dst_w,
+        h: dst_h,
+    }
+    .intersect(clip)
+    .intersect(Rect {
+        x: 0,
+        y: 0,
+        w: fb.width as i32,
+        h: fb.height as i32,
+    });
+    if bounds.w <= 0 || bounds.h <= 0 {
+        return;
+    }
+    let inv_w = cw / dst_w as f32;
+    let inv_h = ch / dst_h as f32;
+    for py in bounds.y..(bounds.y + bounds.h) {
+        let dy = py as f32 - map_cy;
+        let dy2 = dy * dy;
+        if dy2 > map_r2 {
+            continue;
+        }
+        let cy_s = ((py - dst_y0) as f32 * inv_h).floor() as i32;
+        let sy = cy_s - sp.offset_y as i32;
+        if sy < 0 || sy >= sp.height as i32 {
+            continue;
+        }
+        let srow = (sy as usize) * sp.width;
+        let drow = (py as usize) * fb.width;
+        for px in bounds.x..(bounds.x + bounds.w) {
+            let dx = px as f32 - map_cx;
+            if dx * dx + dy2 > map_r2 {
+                continue;
+            }
+            let cx_s = ((px - dst_x0) as f32 * inv_w).floor() as i32;
+            let sx = cx_s - sp.offset_x as i32;
+            if sx < 0 || sx >= sp.width as i32 {
+                continue;
+            }
+            let [sr, sg, sb, sa] = sp.rgba[srow + sx as usize];
+            if sa == 0 {
+                continue;
+            }
+            let p = (drow + px as usize) * 3;
+            blend_rgb(&mut fb.rgb[p..p + 3], [sr, sg, sb], sa as u32);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_minimap_circle(
     fb: &mut FrameBuffer,
     rec: &Recording,
+    assets: &AssetStore,
     palette: &[[u8; 3]],
     minimap_grids: &[Option<[MinimapPlaneGrid; 4]>],
     actor_positions: &HashMap<&str, [f32; 3]>,
     cam_yaw_2048: f32,
     t: f64,
+    scale: f32,
     rect: Rect,
     clip: Rect,
 ) {
@@ -1454,6 +2004,7 @@ fn draw_minimap_circle(
         .and_then(|opt| opt.as_ref())
         .map(|planes| &planes[pplane.clamp(0, 3) as usize]);
 
+    // 1. Pre-baked 4x4 px/tile terrain, curved tile shapes, white walls, red doors & `mapscene` trees
     if let Some(grid) = fast_grid {
         for sy in y0..y1 {
             let dy = sy as f32 - cy;
@@ -1471,9 +2022,7 @@ fn draw_minimap_circle(
                 }
                 let local_x = dx * step_x_dx + base_lx;
                 let local_y = -dx * step_x_dy + base_ly;
-                let tx = (px + local_x).floor() as i32;
-                let ty = (py - local_y).floor() as i32;
-                let col = grid.get(tx, ty);
+                let col = grid.get_subpixel(px + local_x, py - local_y);
                 let p = (row + sx as usize) * 3;
                 fb.rgb[p] = col[0];
                 fb.rgb[p + 1] = col[1];
@@ -1493,7 +2042,6 @@ fn draw_minimap_circle(
                 if dx * dx + dy2 > r2 {
                     continue;
                 }
-                // Map screen (dx, dy) into rotated world tile offset around player
                 let local_x = (dx * cos_y + dy * sin_y) * inv_px_per_tile;
                 let local_y = (-dx * sin_y + dy * cos_y) * inv_px_per_tile;
                 let tx = (px + local_x).floor() as i32;
@@ -1506,13 +2054,13 @@ fn draw_minimap_circle(
                     .get(&(tx, ty, phys))
                     .or_else(|| scene.terrain.tiles.get(&(tx, ty, pplane)));
                 let col = match tile {
-                    Some(TileEntry::Paint { sw, .. }) if *sw != 12345678 => {
-                        palette[(*sw as usize) & 0xFFFF]
+                    Some(TileEntry::Paint { sw, texture, .. }) => {
+                        resolve_minimap_tile_rgb(*sw, *texture, palette, Some(assets))
+                            .unwrap_or([18, 16, 18])
                     }
                     Some(TileEntry::Shaped { faces, .. }) => faces
                         .first()
-                        .filter(|f| f.0 != 12345678)
-                        .map(|f| palette[(f.0 as usize) & 0xFFFF])
+                        .and_then(|f| resolve_minimap_tile_rgb(f.0, f.3, palette, Some(assets)))
                         .unwrap_or([22, 20, 22]),
                     _ => [18, 16, 18],
                 };
@@ -1524,46 +2072,137 @@ fn draw_minimap_circle(
         }
     }
 
-    // Draw NPC dots (yellow) and player dot (white) on minimap
-    for (&aid, pos) in actor_positions {
-        let dtx = pos[0] / 128.0 - px;
-        let dty = pos[2] / 128.0 - py;
-        // Inverse rotate into minimap screen coords
+    // 2. Upright circular OSRS map function icons (bank `$`, fishing, water, trees, dungeon arrows, etc.)
+    let icon_r2 = (radius + 6.0) * (radius + 6.0);
+    if let Some(grid) = fast_grid {
+        for icon in &grid.icons {
+            let dtx = icon.tile_x - px;
+            let dty = icon.tile_y - py;
+            let mx = (dtx * cos_y + dty * sin_y) * px_per_tile;
+            let my = (dtx * sin_y - dty * cos_y) * px_per_tile;
+            if mx * mx + my * my > icon_r2 {
+                continue;
+            }
+            if let Some(frames) = assets.sprites(icon.sprite_id) {
+                if let Some(sp) = frames.first() {
+                    draw_sprite_in_minimap_circle(
+                        fb,
+                        sp,
+                        cx + mx,
+                        cy + my,
+                        scale,
+                        cx,
+                        cy,
+                        r2,
+                        clip,
+                    );
+                }
+            }
+        }
+    }
+
+    // Load authentic OSRS `mapdots` sprites (multi-frame `"mapdots"` or individual 300/511/512 sprites).
+    let mapdots_frames = assets.sprites_by_name("mapdots", 0);
+    let item_dot_sp = mapdots_frames
+        .as_deref()
+        .and_then(|v| (v.len() >= 3).then(|| &v[0]))
+        .cloned()
+        .or_else(|| assets.sprites(300).and_then(|v| v.first().cloned()));
+    let npc_dot_sp = mapdots_frames
+        .as_deref()
+        .and_then(|v| (v.len() >= 3).then(|| &v[1]))
+        .cloned()
+        .or_else(|| assets.sprites(511).and_then(|v| v.first().cloned()));
+    let player_dot_sp = mapdots_frames
+        .as_deref()
+        .and_then(|v| (v.len() >= 3).then(|| &v[2]))
+        .cloned()
+        .or_else(|| assets.sprites(512).and_then(|v| v.first().cloned()));
+
+    let dot_r2 = (radius - 3.0) * (radius - 3.0);
+    let draw_dot = |fb: &mut FrameBuffer,
+                    wx_tile: f32,
+                    wy_tile: f32,
+                    sp: Option<&SpriteFrame>,
+                    fallback_col: [u8; 3]| {
+        let dtx = wx_tile - px;
+        let dty = wy_tile - py;
         let mx = (dtx * cos_y + dty * sin_y) * px_per_tile;
         let my = (dtx * sin_y - dty * cos_y) * px_per_tile;
-        if mx * mx + my * my > (radius - 4.0) * (radius - 4.0) {
+        if mx * mx + my * my > dot_r2 {
+            return;
+        }
+        if let Some(s) = sp {
+            draw_sprite_in_minimap_circle(fb, s, cx + mx, cy + my, scale, cx, cy, r2, clip);
+        } else {
+            let dot_x = (cx + mx).round() as i32;
+            let dot_y = (cy + my).round() as i32;
+            draw_rect_filled_clipped(
+                fb,
+                Rect {
+                    x: dot_x - 2,
+                    y: dot_y - 2,
+                    w: 4,
+                    h: 4,
+                },
+                clip,
+                [15, 15, 15],
+                255,
+            );
+            draw_rect_filled_clipped(
+                fb,
+                Rect {
+                    x: dot_x - 1,
+                    y: dot_y - 1,
+                    w: 2,
+                    h: 2,
+                },
+                clip,
+                fallback_col,
+                255,
+            );
+        }
+    };
+
+    // 3. Red ground item dots (deduplicated per tile)
+    if !scene.ground_items.is_empty() {
+        let mut drawn_tiles: HashSet<(i32, i32)> = HashSet::new();
+        for gi in &scene.ground_items {
+            if t >= gi.start_t && t < gi.end_t && gi.plane == pplane && drawn_tiles.insert((gi.x, gi.y))
+            {
+                draw_dot(
+                    fb,
+                    gi.x as f32 + 0.5,
+                    gi.y as f32 + 0.5,
+                    item_dot_sp.as_ref(),
+                    [235, 30, 30],
+                );
+            }
+        }
+    }
+
+    // 4. Yellow NPC dots (on top of map icons, matching in-game OSRS)
+    for (&aid, pos) in actor_positions {
+        if aid == "player" {
             continue;
         }
-        let dot_x = (cx + mx).round() as i32;
-        let dot_y = (cy + my).round() as i32;
-        let col = if aid == "player" {
-            [255, 255, 255]
-        } else {
-            [255, 235, 45]
-        };
-        draw_rect_filled_clipped(
+        draw_dot(
             fb,
-            Rect {
-                x: dot_x - 2,
-                y: dot_y - 2,
-                w: 4,
-                h: 4,
-            },
-            clip,
-            [15, 15, 15],
-            255,
+            pos[0] / 128.0,
+            pos[2] / 128.0,
+            npc_dot_sp.as_ref(),
+            [255, 235, 45],
         );
-        draw_rect_filled_clipped(
+    }
+
+    // 5. White player dot (always topmost)
+    if let Some(pos) = actor_positions.get("player") {
+        draw_dot(
             fb,
-            Rect {
-                x: dot_x - 1,
-                y: dot_y - 1,
-                w: 2,
-                h: 2,
-            },
-            clip,
-            col,
-            255,
+            pos[0] / 128.0,
+            pos[2] / 128.0,
+            player_dot_sp.as_ref(),
+            [255, 255, 255],
         );
     }
 }
@@ -1837,7 +2476,10 @@ fn draw_osrs_widget_text(
     shadow: bool,
     opacity: u8,
 ) {
-    let b = rect.intersect(clip).intersect(Rect {
+    // Match OSRS `Client.drawInterface`: text clips to the enclosing container `clip` rect,
+    // never tightly to the text component's own scaled `rect` (which otherwise slices off
+    // bitmap font descenders like `p`/`g`/`y` when HUD scale < 1.0).
+    let b = clip.intersect(Rect {
         x: 0,
         y: 0,
         w: fb.width as i32,
@@ -2185,6 +2827,327 @@ fn render_item_icon_36x32(
         max_height: H,
         rgba,
     })
+}
+
+/// Resolve & cache a lit 3D model for a `type == 6` (`WidgetType.MODEL`) HUD component.
+fn get_or_build_widget_model(
+    cache: &WidgetModelCache,
+    assets: &AssetStore,
+    palette: &[[u8; 3]],
+    comp: &WidgetComp,
+) -> Option<Arc<LitModel>> {
+    // Determine `(kind, id)`: raw Index 7 model (`kind = 1`) or `ItemDef` model (`kind = 4`).
+    let key = match comp.model {
+        Some((mid, 1)) if mid >= 0 => (1u8, mid as u32),
+        Some((mid, 4)) if mid >= 0 => (4u8, mid as u32),
+        _ => {
+            let (iid, _, _) = comp.item?;
+            (4u8, iid)
+        }
+    };
+    if let Some(cached) = cache.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    let built = match key.0 {
+        1 => assets.model(key.1).map(|raw| {
+            let lit = raw.light(64, 768, -50, -10, -50, palette, |tid| {
+                if tid < 0 {
+                    0
+                } else {
+                    assets.texture(tid as u32).map(|t| t.average_hsl).unwrap_or(64)
+                }
+            });
+            Arc::new(lit)
+        }),
+        4 => assets.item(key.1).and_then(|item| {
+            if item.inventory_model < 0 {
+                return None;
+            }
+            let mut md = (*assets.model(item.inventory_model as u32)?).clone();
+            md.paint(
+                &item.recolor_from,
+                &item.recolor_to,
+                &item.retexture_from,
+                &item.retexture_to,
+                item.full_recolor,
+            );
+            md.scale(item.resize_x, item.resize_y, item.resize_z);
+            let lit = md.light(
+                item.ambient + 64,
+                item.contrast + 768,
+                -50,
+                -10,
+                -50,
+                palette,
+                |tid| {
+                    if tid < 0 {
+                        0
+                    } else {
+                        assets.texture(tid as u32).map(|t| t.average_hsl).unwrap_or(64)
+                    }
+                },
+            );
+            Some(Arc::new(lit))
+        }),
+        _ => None,
+    };
+    cache.lock().unwrap().insert(key, built.clone());
+    built
+}
+
+/// Rasterize an OSRS `type == 6` 3D HUD widget model (e.g. `Group 153` Quest Complete parchment
+/// scroll `model 3032`, wax seal `model 3037`, and 3D reward item) into an isolated depth-buffered
+/// scratch region clipped to the parent container `clip`.
+fn draw_widget_model_3d(
+    ctx: &mut DrawCtx<'_>,
+    comp: &WidgetComp,
+    rect: Rect,
+    clip: Rect,
+    opacity: u8,
+) {
+    let bounds = clip.intersect(Rect {
+        x: 0,
+        y: 0,
+        w: ctx.fb.width as i32,
+        h: ctx.fb.height as i32,
+    });
+    if bounds.w <= 0 || bounds.h <= 0 || opacity == 0 {
+        return;
+    }
+    let Some(lit) = get_or_build_widget_model(ctx.widget_models, ctx.assets, ctx.palette, comp)
+    else {
+        return;
+    };
+    let vc = lit.vx.len();
+    if vc == 0 || lit.faces.is_empty() {
+        return;
+    }
+
+    let zoom = if comp.model_zoom > 0 {
+        comp.model_zoom as f32
+    } else {
+        512.0
+    };
+    let (sine, cosine) = trig_tables();
+    // `3d-recorder` emits `rot = [getRotationX(), getRotationY(), getRotationZ()]`:
+    // `rot[0]` = X pitch (`modelAngleX`), `rot[1]` = Z roll (`modelAngleZ`), `rot[2]` = Y yaw (`modelAngleY`).
+    let rx = (comp.model_rot[0] & 2047) as usize;
+    let rz = (comp.model_rot[1] & 2047) as usize;
+    let ry = (comp.model_rot[2] & 2047) as usize;
+    let sx = sine[rx] as f32 / 65536.0;
+    let cx_ang = cosine[rx] as f32 / 65536.0;
+    let sy = sine[ry] as f32 / 65536.0;
+    let cy_ang = cosine[ry] as f32 / 65536.0;
+    let sz = sine[rz] as f32 / 65536.0;
+    let cz_ang = cosine[rz] as f32 / 65536.0;
+
+    // Exact OSRS `Client.drawInterface` + `Model.drawFrustum` vertex transform:
+    // Roll Z -> Yaw Y -> Translate `(0, model_height/2 + sin(xan)*zoom, cos(xan)*zoom)` -> Pitch X.
+    let model_height = lit.vy.iter().fold(0.0f32, |acc, &y| acc.max(-y));
+    let ty = model_height * 0.5 + sx * zoom;
+    let tz = cx_ang * zoom;
+
+    let center_x = rect.x as f32 + rect.w as f32 * 0.5;
+    let center_y = rect.y as f32 + rect.h as f32 * 0.5;
+    let focal = 512.0 * ctx.scale;
+
+    let mut view_verts = Vec::with_capacity(vc);
+    let mut min_sx = f32::INFINITY;
+    let mut max_sx = f32::NEG_INFINITY;
+    let mut min_sy = f32::INFINITY;
+    let mut max_sy = f32::NEG_INFINITY;
+    let mut any_near = false;
+
+    for vi in 0..vc {
+        let mut x = lit.vx[vi];
+        let mut y = lit.vy[vi];
+        let mut z = lit.vz[vi];
+        if rz != 0 {
+            let nx = x * cz_ang + y * sz;
+            let ny = y * cz_ang - x * sz;
+            x = nx;
+            y = ny;
+        }
+        if ry != 0 {
+            let nx = x * cy_ang + z * sy;
+            let nz = z * cy_ang - x * sy;
+            x = nx;
+            z = nz;
+        }
+        let y3 = y + ty;
+        let z3 = z + tz;
+        let y_view = y3 * cx_ang - z3 * sx;
+        let z_view = y3 * sx + z3 * cx_ang;
+        view_verts.push([x, y_view, z_view]);
+        if z_view < 48.0 {
+            any_near = true;
+        } else {
+            let inv = focal / z_view;
+            let px = center_x + x * inv;
+            let py = center_y + y_view * inv;
+            min_sx = min_sx.min(px);
+            max_sx = max_sx.max(px);
+            min_sy = min_sy.min(py);
+            max_sy = max_sy.max(py);
+        }
+    }
+
+    let target = if any_near {
+        bounds
+    } else {
+        if !min_sx.is_finite() {
+            return;
+        }
+        let x0 = (min_sx.floor() as i32 - 2).max(bounds.x);
+        let y0 = (min_sy.floor() as i32 - 2).max(bounds.y);
+        let x1 = (max_sx.ceil() as i32 + 2).min(bounds.x + bounds.w);
+        let y1 = (max_sy.ceil() as i32 + 2).min(bounds.y + bounds.h);
+        Rect {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0),
+            h: (y1 - y0).max(0),
+        }
+    };
+    if target.w <= 0 || target.h <= 0 {
+        return;
+    }
+
+    let tw = target.w as usize;
+    let th = target.h as usize;
+    let mut scratch = FrameBuffer::new(tw, th, [0, 0, 0]);
+    // Seed scratch RGB with the underlying framebuffer so semi-transparent faces blend seamlessly
+    // against both the world scene and any widgets drawn beneath this model.
+    let fb_w = ctx.fb.width;
+    let tx0 = target.x as usize;
+    let ty0 = target.y as usize;
+    for row in 0..th {
+        let src_off = ((ty0 + row) * fb_w + tx0) * 3;
+        let dst_off = row * tw * 3;
+        scratch.rgb[dst_off..dst_off + tw * 3]
+            .copy_from_slice(&ctx.fb.rgb[src_off..src_off + tw * 3]);
+    }
+
+    let mut cam = Camera::from_osrs(0.0, 0.0, 0.0, 0.0, 0.0, focal, tw, th);
+    cam.cx = center_x - target.x as f32;
+    cam.cy = center_y - target.y as f32;
+
+    let min_prio = lit.min_priority;
+    let max_prio = lit.max_priority;
+    let layered = max_prio > min_prio;
+    let prio_start = if layered { min_prio } else { 0 };
+    let prio_end = if layered { max_prio } else { 0 };
+
+    let mut tex_cache: HashMap<i16, Option<Arc<crate::cache::TexturePixels>>> = HashMap::new();
+    let mut transparent: Vec<(f32, WorldTri)> = Vec::new();
+
+    for pass_prio in prio_start..=prio_end {
+        let z_bias = if layered {
+            (pass_prio.saturating_sub(min_prio)) as f32 * 0.45
+        } else {
+            0.0
+        };
+        for &LitFace {
+            i1,
+            i2,
+            i3,
+            c1,
+            c2,
+            c3,
+            alpha,
+            priority,
+            tex_id,
+            uv1,
+            uv2,
+            uv3,
+            ..
+        } in &lit.faces
+        {
+            if alpha == 255 || (layered && priority != pass_prio) {
+                continue;
+            }
+            let v0 = view_verts[i1];
+            let v1 = view_verts[i2];
+            let v2 = view_verts[i3];
+            let tri = WorldTri {
+                v0,
+                v1,
+                v2,
+                c0: c1,
+                c1: c2,
+                c2: c3,
+                alpha,
+                tex_id,
+                uv0: uv1,
+                uv1: uv2,
+                uv2: uv3,
+            };
+            if alpha == 0 {
+                let tex = if tex_id >= 0 {
+                    tex_cache
+                        .entry(tex_id)
+                        .or_insert_with(|| ctx.assets.texture_pixels(tex_id as u32))
+                        .as_deref()
+                        .map(|tp| (tp, 0.0, 0.0))
+                } else {
+                    None
+                };
+                scratch.draw_world_tri_tex_biased(
+                    &cam,
+                    &tri,
+                    tex,
+                    false,
+                    z_bias,
+                    100_000.0,
+                    200_000.0,
+                );
+            } else {
+                let avg_z = (v0[2] + v1[2] + v2[2]) * (1.0 / 3.0);
+                transparent.push((avg_z, tri));
+            }
+        }
+    }
+
+    if !transparent.is_empty() {
+        transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, tri) in &transparent {
+            let tex = if tri.tex_id >= 0 {
+                tex_cache
+                    .entry(tri.tex_id)
+                    .or_insert_with(|| ctx.assets.texture_pixels(tri.tex_id as u32))
+                    .as_deref()
+                    .map(|tp| (tp, 0.0, 0.0))
+            } else {
+                None
+            };
+            scratch.draw_world_tri_transparent_tex(&cam, tri, tex, 100_000.0, 200_000.0);
+        }
+    }
+
+    // Copy rendered pixels back into `ctx.fb`, respecting widget-level `opacity`.
+    if opacity == 255 {
+        for row in 0..th {
+            let src_off = row * tw * 3;
+            let dst_off = ((ty0 + row) * fb_w + tx0) * 3;
+            ctx.fb.rgb[dst_off..dst_off + tw * 3]
+                .copy_from_slice(&scratch.rgb[src_off..src_off + tw * 3]);
+        }
+    } else {
+        let a = opacity as u32;
+        for row in 0..th {
+            let s_row = row * tw * 3;
+            let d_row = ((ty0 + row) * fb_w + tx0) * 3;
+            for col in 0..tw {
+                let s = s_row + col * 3;
+                let d = d_row + col * 3;
+                blend_rgb(
+                    &mut ctx.fb.rgb[d..d + 3],
+                    [scratch.rgb[s], scratch.rgb[s + 1], scratch.rgb[s + 2]],
+                    a,
+                );
+            }
+        }
+    }
 }
 
 #[inline]
@@ -3083,12 +4046,44 @@ mod tests {
         );
         let rec = Recording::load_from_bytes(ndjson.as_bytes(), 64 * 1024).unwrap();
         let palette = crate::cache::defs::build_hsl_palette(0.75);
-        let hud = HudRenderer::build(&rec, &palette);
+        let hud = HudRenderer::build(&rec, &palette, None);
         // Before close: Group 174 is active and un-withheld
         let g_before = hud.snapshots[0].1.groups.get(&174).unwrap();
         assert!(!g_before.withheld && !g_before.comps.is_empty());
         // After closed:true at t=1.5s: Group 174 is cleared & withheld so black fade never lingers
         let g_after = hud.snapshots.last().unwrap().1.groups.get(&174).unwrap();
         assert!(g_after.withheld && g_after.comps.is_empty());
+    }
+
+    #[test]
+    fn quest_complete_type6_widget_models_parse_into_hud_state() {
+        let ndjson = concat!(
+            "{\"type\":\"mccr.header\",\"format\":\"mccr/0.1\",\"osrs\":{\"cache_revision\":243}}\n",
+            "{\"type\":\"osrs.widgets\",\"elapsed_s\":0.0,\"payload\":{\"canvas\":[768,624],\"resizable\":true}}\n",
+            "{\"type\":\"osrs.widgets\",\"elapsed_s\":13.0,\"payload\":{\"group\":153,\"whole\":true,\"parent\":10747920,\"c\":[",
+            "{\"k\":2,\"type\":6,\"parent\":1,\"at\":[240,134,32,28],\"model\":[3032,1],\"zoom\":554,\"rot\":[502,0,2047]},",
+            "{\"k\":5,\"type\":6,\"parent\":1,\"at\":[78,128,80,80],\"item\":[10010,400,2],\"model\":[-1,1],\"zoom\":576,\"rot\":[152,0,1956]},",
+            "{\"k\":7,\"type\":6,\"parent\":1,\"at\":[384,201,32,32],\"model\":[3037,1],\"zoom\":800,\"rot\":[500,0,0]}",
+            "]}}\n"
+        );
+        let rec = Recording::load_from_bytes(ndjson.as_bytes(), 64 * 1024).unwrap();
+        let palette = crate::cache::defs::build_hsl_palette(0.75);
+        let hud = HudRenderer::build(&rec, &palette, None);
+        let g153 = hud.snapshots.last().unwrap().1.groups.get(&153).unwrap();
+        assert_eq!(g153.comps.len(), 3);
+        // k=2: Quest Complete parchment scroll model 3032
+        assert_eq!(g153.comps[0].comp_type, 6);
+        assert_eq!(g153.comps[0].model, Some((3032, 1)));
+        assert_eq!(g153.comps[0].model_zoom, 554);
+        assert_eq!(g153.comps[0].model_rot, [502, 0, 2047]);
+        // k=5: 3D reward item model (model_id == -1 -> falls back to item 10010)
+        assert_eq!(g153.comps[1].model, Some((-1, 1)));
+        assert_eq!(g153.comps[1].item, Some((10010, 400, 2)));
+        assert_eq!(g153.comps[1].model_zoom, 576);
+        assert_eq!(g153.comps[1].model_rot, [152, 0, 1956]);
+        // k=7: Quest ribbon wax seal model 3037
+        assert_eq!(g153.comps[2].model, Some((3037, 1)));
+        assert_eq!(g153.comps[2].model_zoom, 800);
+        assert_eq!(g153.comps[2].model_rot, [500, 0, 0]);
     }
 }

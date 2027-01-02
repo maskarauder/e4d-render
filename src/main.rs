@@ -255,8 +255,8 @@ enum Commands {
         /// Orbit speed in degrees/sec for orbit mode
         #[arg(long, default_value_t = 12.0)]
         orbit_speed: f32,
-        /// x264 CRF quality (lower = sharper/larger; 23-26 is ideal for Discord <10 MB)
-        #[arg(long, default_value_t = 24)]
+        /// x264 CRF quality (lower = sharper/larger; 20-23 is ideal for Discord <10 MB)
+        #[arg(long, default_value_t = 20)]
         crf: u8,
         /// x264 speed preset (ultrafast, superfast, veryfast, faster, fast, medium)
         #[arg(long, default_value = "veryfast")]

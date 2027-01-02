@@ -2039,12 +2039,14 @@ pub fn apply_seasonal_tile_hsl(
     match scene_gfx.seasonal_theme {
         SeasonalTheme::Winter => {
             // 117 HD `WINTER_GRASS` / `WINTER_DIRT` / `WINTER_GRUNGE` rule:
-            // Remap natural grass & earthy dirt (hue 6..=26, saturation >= 2) to bright crisp snow
-            // (`L = 86..=114`) while preserving subtle hill-shading contrast from the original `l`.
-            if (6..=26).contains(&h) && s >= 2 && (10..=96).contains(&l) {
-                let snow_l = (86 + ((l - 10).max(0) * 28) / 86).clamp(86, 114);
+            // Cover green/olive grass broadly (`h = 10..=26, l = 3..=96`) so shaded grass never
+            // punches dark holes into snow hills, and gently snow-cover lighter earth (`h = 6..=9, l >= 14`).
+            let is_grass = (10..=26).contains(&h) && s >= 2 && (3..=96).contains(&l);
+            let is_earth = (6..=9).contains(&h) && s >= 2 && (14..=96).contains(&l);
+            if is_grass || is_earth {
+                let snow_l = (82 + ((l - 3).max(0) * 32) / 93).clamp(82, 114);
                 // Cool subtle ice-white hue (38, sat 1 for shaded slopes, 0 for bright snow)
-                let snow_s = if snow_l < 100 { 1 } else { 0 };
+                let snow_s = if snow_l < 98 { 1 } else { 0 };
                 let snow_h = if snow_s > 0 { 38 } else { 0 };
                 ((snow_h as u16) << 10) | ((snow_s as u16) << 7) | (snow_l as u16)
             } else {
@@ -2137,11 +2139,12 @@ pub fn tint_seasonal_foliage_texture(
                 ]);
             }
             SeasonalTheme::Winter => {
-                // Frost-dusted snowy leaves: bright upper leaf pixels turn snow-white, darker shaded leaves stay cool frosty green-grey.
-                let snow_mix = smoothstep(0.24, 0.52, v);
-                let fr = mix_f32(r as f32 * 0.85, 226.0, snow_mix);
-                let fg = mix_f32(g as f32 * 0.90, 236.0, snow_mix);
-                let fb = mix_f32(b as f32 * 1.05 + 14.0, 248.0, snow_mix);
+                // Soft frost-dusted snowy leaves: lift dark shadows slightly and blend smoothly
+                // into cool winter snow so zoomed-out tree canopies look cohesive instead of speckled.
+                let snow_mix = smoothstep(0.20, 0.62, v);
+                let fr = mix_f32(r as f32 * 0.82 + 24.0, 218.0, snow_mix);
+                let fg = mix_f32(g as f32 * 0.88 + 28.0, 228.0, snow_mix);
+                let fb = mix_f32(b as f32 * 1.00 + 38.0, 242.0, snow_mix);
                 out.push([
                     fr.clamp(0.0, 255.0) as u8,
                     fg.clamp(0.0, 255.0) as u8,

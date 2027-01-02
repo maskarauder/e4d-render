@@ -9,28 +9,161 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::cache::defs::{
-    decode_frame, decode_framemap, decode_hitsplat, decode_item, decode_kit, decode_npc,
-    decode_object, decode_sequence, decode_spotanim, decode_sprites, decode_texture, FrameDef,
-    FramemapDef, HitSplatDef, ItemDef, KitDef, NpcDef, ObjectDef, OsrsFont, SequenceDef,
-    SpotAnimDef, SpriteFrame, TextureDef,
+    decode_area, decode_frame, decode_framemap, decode_hitsplat, decode_item, decode_kit,
+    decode_npc, decode_object, decode_sequence, decode_spotanim, decode_sprites, decode_texture,
+    AreaDef, FrameDef, FramemapDef, HitSplatDef, ItemDef, KitDef, NpcDef, ObjectDef, OsrsFont,
+    SequenceDef, SpotAnimDef, SpriteFrame, TextureDef,
 };
 use crate::cache::maya::{decode_maya_anim, MayaAnimDef};
 use crate::cache::model::{decode_model, ModelData};
 use crate::cache::openrs2::OpenRs2Cache;
 
-/// Pre-baked 128x128 OSRS surface texture ready for fast tiled software rasterization.
+/// Pre-baked 128x128 OSRS surface texture with pre-filtered mipmap chain (`64`, `32`, `16`, `8`)
+/// for crisp, shimmer-free bilinear software rasterization.
 #[derive(Debug, Clone)]
 pub struct TexturePixels {
     /// 128x128 RGBA pixels (gamma-adjusted to match OSRS `brightness = 0.75`).
     /// `alpha == 0` marks cutout transparent texels.
     pub pixels: Vec<[u8; 4]>,
+    /// Pre-filtered 2x2 box-downsampled mip levels: `[64x64, 32x32, 16x16, 8x8]`.
+    pub mips: [Vec<[u8; 4]>; 4],
     /// 1=down (-v), 2=left (-u), 3=up (+v), 4=right (+u), 0=static.
     pub anim_direction: u8,
     /// Scroll speed in texels per 20ms OSRS client cycle.
     pub anim_speed: u8,
 }
 
+fn downsample_rgba_2x(src: &[[u8; 4]], src_dim: usize) -> Vec<[u8; 4]> {
+    let dst_dim = (src_dim / 2).max(1);
+    let mut dst = vec![[0u8; 4]; dst_dim * dst_dim];
+    for y in 0..dst_dim {
+        let sy = y * 2;
+        let row0 = sy * src_dim;
+        let row1 = (sy + 1) * src_dim;
+        let drow = y * dst_dim;
+        for x in 0..dst_dim {
+            let sx = x * 2;
+            let p = [
+                src[row0 + sx],
+                src[row0 + sx + 1],
+                src[row1 + sx],
+                src[row1 + sx + 1],
+            ];
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut a_sum = 0u32;
+            for [r, g, b, a] in p {
+                let au = a as u32;
+                r_sum += r as u32 * au;
+                g_sum += g as u32 * au;
+                b_sum += b as u32 * au;
+                a_sum += au;
+            }
+            if a_sum == 0 {
+                dst[drow + x] = [0, 0, 0, 0];
+            } else {
+                // Divide RGB by opaque weight so transparent leaf cutouts never bleed black halos.
+                let half = a_sum / 2;
+                let r = ((r_sum + half) / a_sum).min(255) as u8;
+                let g = ((g_sum + half) / a_sum).min(255) as u8;
+                let b = ((b_sum + half) / a_sum).min(255) as u8;
+                // Gentle alpha-coverage boost preserves distant foliage silhouette density.
+                let avg_a = (a_sum + 2) / 4;
+                let out_a = if avg_a == 255 {
+                    255
+                } else {
+                    ((avg_a * 5 + 2) / 4).min(255) as u8
+                };
+                dst[drow + x] = [r, g, b, out_a];
+            }
+        }
+    }
+    dst
+}
+
 impl TexturePixels {
+    pub fn from_rgba_128(pixels: Vec<[u8; 4]>, anim_direction: u8, anim_speed: u8) -> Self {
+        let m64 = downsample_rgba_2x(&pixels, 128);
+        let m32 = downsample_rgba_2x(&m64, 64);
+        let m16 = downsample_rgba_2x(&m32, 32);
+        let m8 = downsample_rgba_2x(&m16, 16);
+        Self {
+            pixels,
+            mips: [m64, m32, m16, m8],
+            anim_direction,
+            anim_speed,
+        }
+    }
+
+    #[inline]
+    pub fn mip_slice(&self, level: usize) -> (&[[u8; 4]], usize) {
+        match level {
+            0 => (&self.pixels, 128),
+            1 => (&self.mips[0], 64),
+            2 => (&self.mips[1], 32),
+            3 => (&self.mips[2], 16),
+            _ => (&self.mips[3], 8),
+        }
+    }
+
+    /// Bilinearly sample mip `level` at normalized texture coordinates `(u, v)` with alpha-safe
+    /// cutout filtering (no dark fringes around transparent leaf edges).
+    #[inline]
+    pub fn sample_bilinear(&self, level: usize, u: f32, v: f32) -> [u8; 4] {
+        let (pix, dim) = self.mip_slice(level);
+        let mask = (dim - 1) as i32;
+        let fu = u * dim as f32 - 0.5;
+        let fv = v * dim as f32 - 0.5;
+        let ix0 = fu.floor() as i32;
+        let iy0 = fv.floor() as i32;
+        let fx = ((fu - ix0 as f32) * 256.0).clamp(0.0, 256.0) as u32;
+        let fy = ((fv - iy0 as f32) * 256.0).clamp(0.0, 256.0) as u32;
+        let ifx = 256 - fx;
+        let ify = 256 - fy;
+
+        let x0 = (ix0 & mask) as usize;
+        let x1 = ((ix0 + 1) & mask) as usize;
+        let y0 = ((iy0 & mask) as usize) * dim;
+        let y1 = (((iy0 + 1) & mask) as usize) * dim;
+
+        let t00 = pix[y0 + x0];
+        let t10 = pix[y0 + x1];
+        let t01 = pix[y1 + x0];
+        let t11 = pix[y1 + x1];
+
+        let w00 = ifx * ify;
+        let w10 = fx * ify;
+        let w01 = ifx * fy;
+        let w11 = fx * fy;
+
+        // Fast path for fully opaque textures (water, wood planks, walls, roofs).
+        if (t00[3] & t10[3] & t01[3] & t11[3]) == 255 {
+            let r = (t00[0] as u32 * w00 + t10[0] as u32 * w10 + t01[0] as u32 * w01 + t11[0] as u32 * w11 + 32768) >> 16;
+            let g = (t00[1] as u32 * w00 + t10[1] as u32 * w10 + t01[1] as u32 * w01 + t11[1] as u32 * w11 + 32768) >> 16;
+            let b = (t00[2] as u32 * w00 + t10[2] as u32 * w10 + t01[2] as u32 * w01 + t11[2] as u32 * w11 + 32768) >> 16;
+            return [r as u8, g as u8, b as u8, 255];
+        }
+
+        // Alpha-weighted blend for cutout foliage textures (prevents transparent holes bleeding black).
+        let wa00 = (w00 * t00[3] as u32) >> 8;
+        let wa10 = (w10 * t10[3] as u32) >> 8;
+        let wa01 = (w01 * t01[3] as u32) >> 8;
+        let wa11 = (w11 * t11[3] as u32) >> 8;
+        let wa_sum = wa00 + wa10 + wa01 + wa11;
+        let alpha_avg = (wa_sum + 128) >> 8;
+        if alpha_avg < 64 || wa_sum == 0 {
+            return [0, 0, 0, 0];
+        }
+        let half = wa_sum / 2;
+        let r = ((t00[0] as u32 * wa00 + t10[0] as u32 * wa10 + t01[0] as u32 * wa01 + t11[0] as u32 * wa11 + half) / wa_sum).min(255) as u8;
+        let g = ((t00[1] as u32 * wa00 + t10[1] as u32 * wa10 + t01[1] as u32 * wa01 + t11[1] as u32 * wa11 + half) / wa_sum).min(255) as u8;
+        let b = ((t00[2] as u32 * wa00 + t10[2] as u32 * wa10 + t01[2] as u32 * wa01 + t11[2] as u32 * wa11 + half) / wa_sum).min(255) as u8;
+        // Snap solid interior texels to opaque 255 so foliage depth writes cleanly while edges soften.
+        let out_a = if alpha_avg >= 180 { 255 } else { alpha_avg as u8 };
+        [r, g, b, out_a]
+    }
+
     /// Compute `(du, dv)` texture UV scroll offset at timestamp `t` seconds.
     #[inline]
     pub fn anim_uv_offset(&self, t: f64) -> (f32, f32) {
@@ -61,6 +194,7 @@ pub struct AssetStore {
     textures: Mutex<HashMap<u32, Option<Arc<TextureDef>>>>,
     texture_pixels: Mutex<HashMap<u32, Option<Arc<TexturePixels>>>>,
     hitsplats: Mutex<HashMap<u32, Option<Arc<HitSplatDef>>>>,
+    areas: Mutex<HashMap<u32, Option<Arc<AreaDef>>>>,
     sprites: Mutex<HashMap<u32, Option<Arc<Vec<SpriteFrame>>>>>,
     fonts: Mutex<HashMap<u32, Option<Arc<OsrsFont>>>>,
     sounds_pcm: Mutex<HashMap<u32, Option<Arc<Vec<f32>>>>>,
@@ -85,6 +219,7 @@ impl AssetStore {
             textures: Mutex::new(HashMap::new()),
             texture_pixels: Mutex::new(HashMap::new()),
             hitsplats: Mutex::new(HashMap::new()),
+            areas: Mutex::new(HashMap::new()),
             sprites: Mutex::new(HashMap::new()),
             fonts: Mutex::new(HashMap::new()),
             sounds_pcm: Mutex::new(HashMap::new()),
@@ -110,12 +245,13 @@ impl AssetStore {
             (2, 12), // sequences
             (2, 13), // spotanims
             (2, 32), // hitsplats
+            (2, 35), // areas (WorldMapElement minimap icons)
             (9, 0),  // textures
         ];
         self.raw.prefetch_groups(&to_fetch);
         // Trigger parallel unpack of config groups into memory
         use rayon::prelude::*;
-        let groups: [(u8, u32); 8] = [
+        let groups: [(u8, u32); 9] = [
             (2, 3),
             (2, 6),
             (2, 9),
@@ -123,6 +259,7 @@ impl AssetStore {
             (2, 12),
             (2, 13),
             (2, 32),
+            (2, 35),
             (9, 0),
         ];
         groups.par_iter().for_each(|&(idx, grp)| {
@@ -144,6 +281,33 @@ impl AssetStore {
             .map(Arc::new);
         self.objects.lock().unwrap().insert(id, decoded.clone());
         decoded
+    }
+
+    pub fn area(&self, id: u32) -> Option<Arc<AreaDef>> {
+        if let Some(v) = self.areas.lock().unwrap().get(&id) {
+            return v.clone();
+        }
+        let decoded = self
+            .raw
+            .get_file(2, 35, id)
+            .ok()
+            .flatten()
+            .and_then(|b| decode_area(id, &b).ok())
+            .map(Arc::new);
+        self.areas.lock().unwrap().insert(id, decoded.clone());
+        decoded
+    }
+
+    /// Look up an Index 8 sprite archive by its JS5 name (e.g. `"mapscene"`, `"mapdots"`),
+    /// falling back to `fallback_group` when name hashes are absent.
+    pub fn sprites_by_name(&self, name: &str, fallback_group: u32) -> Option<Arc<Vec<SpriteFrame>>> {
+        let group_id = self
+            .raw
+            .get_reference_table(8)
+            .ok()
+            .and_then(|t| t.names.get(&crate::cache::js5::js5_name_hash(name)).copied())
+            .unwrap_or(fallback_group);
+        self.sprites(group_id)
     }
 
     pub fn npc(&self, id: u32) -> Option<Arc<NpcDef>> {
@@ -460,11 +624,11 @@ impl AssetStore {
                     pixels[dst_row + x] = [gamma(r), gamma(g), gamma(b), a];
                 }
             }
-            Some(Arc::new(TexturePixels {
+            Some(Arc::new(TexturePixels::from_rgba_128(
                 pixels,
-                anim_direction: def.anim_direction,
-                anim_speed: def.anim_speed,
-            }))
+                def.anim_direction,
+                def.anim_speed,
+            )))
         });
         self.texture_pixels
             .lock()
@@ -659,5 +823,46 @@ mod tests {
         assert_eq!(flags[0], 0);
         // Truncated buffer rejected safely
         assert!(decode_map_terrain_flags(&buf[..buf.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn texture_mipmaps_preserve_cutout_color_and_bilinear_smooths() {
+        // Checkerboard of bright green opaque pixels and black transparent holes (like leaf textures).
+        let mut pixels = vec![[0u8; 4]; 128 * 128];
+        for y in 0..128 {
+            for x in 0..128 {
+                if ((x + y) & 1) == 0 {
+                    pixels[y * 128 + x] = [40, 200, 60, 255];
+                } else {
+                    pixels[y * 128 + x] = [0, 0, 0, 0];
+                }
+            }
+        }
+        let tp = TexturePixels::from_rgba_128(pixels, 0, 0);
+        // Mip 1 (64x64) must keep pure [40, 200, 60] without black-hole darkening!
+        let c = tp.mips[0][0];
+        assert_eq!(c[0], 40);
+        assert_eq!(c[1], 200);
+        assert_eq!(c[2], 60);
+        assert!(c[3] >= 128, "expected preserved alpha coverage, got {}", c[3]);
+
+        // Bilinear sampling across mip 2 returns the exact un-darkened leaf color.
+        let s = tp.sample_bilinear(2, 0.37, 0.61);
+        assert_eq!([s[0], s[1], s[2]], [40, 200, 60]);
+    }
+
+    #[test]
+    fn decode_area_parses_sprite_id_and_minimap_visibility() {
+        // Opcode 1 (bigSmart2 = 1453 -> Bank icon), Opcode 3 ("Bank\0"), Opcode 7 (flags = 0x01 visible), 0
+        let visible_bytes = [1u8, 0x05, 0xAD, 3, b'B', b'a', b'n', b'k', 0, 7, 0x01, 0];
+        let bank = decode_area(42, &visible_bytes).unwrap();
+        assert_eq!(bank.sprite_id, 1453);
+        assert_eq!(bank.name, "Bank");
+        assert!(bank.draw_on_minimap);
+
+        // Opcode 7 with bit 0 clear hides the icon from minimap
+        let hidden_bytes = [1u8, 0x05, 0xAD, 7, 0x02, 0];
+        let hidden = decode_area(43, &hidden_bytes).unwrap();
+        assert!(!hidden.draw_on_minimap);
     }
 }

@@ -230,6 +230,12 @@ pub struct WidgetCompPatch {
     pub align: Option<[u8; 3]>,
     pub shadow: Option<bool>,
     pub item: Option<(u32, i32, u8)>,
+    /// 3D widget model (`type == 6`): `(model_id, model_type)` where `1` = raw Index 7 model.
+    pub model: Option<(i32, u8)>,
+    pub model_zoom: Option<i32>,
+    /// 3D widget rotation `[xan, zan, yan]` in OSRS 0..2048 units.
+    pub model_rot: Option<[i32; 3]>,
+    pub model_anim: Option<i32>,
     pub scroll: Option<[i32; 2]>,
 }
 
@@ -2791,6 +2797,44 @@ fn parse_widget_event(t: f64, payload: &Value) -> Option<WidgetEvent> {
                         p.item = Some((id as u32, qty, mode));
                     }
                 }
+            }
+            if let Some(m) = obj
+                .get("model")
+                .or_else(|| obj.get("md"))
+                .and_then(|a| a.as_array())
+            {
+                if !m.is_empty() {
+                    let mid = m[0].as_i64().unwrap_or(-1) as i32;
+                    let mty = m.get(1).and_then(|x| x.as_u64()).unwrap_or(1) as u8;
+                    p.model = Some((mid, mty));
+                }
+            }
+            if let Some(z) = obj
+                .get("zoom")
+                .or_else(|| obj.get("zm"))
+                .and_then(|x| x.as_i64())
+            {
+                p.model_zoom = Some(z as i32);
+            }
+            if let Some(r) = obj
+                .get("rot")
+                .or_else(|| obj.get("rt"))
+                .and_then(|a| a.as_array())
+            {
+                if r.len() >= 3 {
+                    p.model_rot = Some([
+                        r[0].as_i64().unwrap_or(0) as i32,
+                        r[1].as_i64().unwrap_or(0) as i32,
+                        r[2].as_i64().unwrap_or(0) as i32,
+                    ]);
+                }
+            }
+            if let Some(an) = obj
+                .get("anim")
+                .or_else(|| obj.get("an"))
+                .and_then(|x| x.as_i64())
+            {
+                p.model_anim = Some(an as i32);
             }
             if let Some(sc) = obj
                 .get("scroll")

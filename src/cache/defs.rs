@@ -58,6 +58,15 @@ pub struct ObjectDef {
     pub offset_height: i32,
     pub offset_y: i32,
     pub raise: i32,
+    /// Collision/blocking type (`0` = non-blocking, `1` = ground/decor, `2` = solid wall/object).
+    pub interact_type: u8,
+    /// OSRS `wallOrDoor` (`1` = interactive door/gate drawn red on minimap, `0` = plain wall drawn white).
+    pub wall_or_door: i8,
+    pub has_actions: bool,
+    /// Index into Index 8 `mapscene` sprite archive (`-1` = none).
+    pub map_scene_id: i32,
+    /// Index into Index 2 archive 35 `WorldMapElement` / `AreaDef` (`-1` = none).
+    pub map_area_id: i32,
 }
 
 impl Default for ObjectDef {
@@ -87,6 +96,11 @@ impl Default for ObjectDef {
             offset_height: 0,
             offset_y: 0,
             raise: 0,
+            interact_type: 2,
+            wall_or_door: -1,
+            has_actions: false,
+            map_scene_id: -1,
+            map_area_id: -1,
         }
     }
 }
@@ -146,10 +160,9 @@ pub fn decode_object(id: u32, bytes: &[u8]) -> Result<ObjectDef> {
             }
             14 => def.size_x = r.read_u8()? as i32,
             15 => def.size_y = r.read_u8()? as i32,
-            17 | 18 => {}
-            19 => {
-                let _ = r.read_u8()?;
-            }
+            17 => def.interact_type = 0,
+            18 => {}
+            19 => def.wall_or_door = r.read_u8()? as i8,
             21 => def.contoured_ground = 0,
             22 => def.non_flat_shading = true,
             23 => {}
@@ -157,13 +170,16 @@ pub fn decode_object(id: u32, bytes: &[u8]) -> Result<ObjectDef> {
                 let a = r.read_u16()? as i32;
                 def.animation_id = if a == 0xFFFF { -1 } else { a };
             }
-            27 => {}
+            27 => def.interact_type = 1,
             28 => {
                 let _ = r.read_u8()?;
             }
             29 => def.ambient = r.read_i8()? as i32,
             30..=34 => {
-                let _ = r.read_string()?;
+                let act = r.read_string()?;
+                if !act.is_empty() && !act.eq_ignore_ascii_case("hidden") {
+                    def.has_actions = true;
+                }
             }
             39 => def.contrast = (r.read_i8()? as i32) * 25,
             40 => {
@@ -193,9 +209,7 @@ pub fn decode_object(id: u32, bytes: &[u8]) -> Result<ObjectDef> {
             65 => def.scale_x = r.read_u16()? as i32,
             66 => def.scale_height = r.read_u16()? as i32,
             67 => def.scale_y = r.read_u16()? as i32,
-            68 => {
-                let _ = r.read_u16()?;
-            }
+            68 => def.map_scene_id = r.read_u16()? as i32,
             69 => {
                 let _ = r.read_i8()?;
             }
@@ -230,9 +244,7 @@ pub fn decode_object(id: u32, bytes: &[u8]) -> Result<ObjectDef> {
                 }
             }
             81 => def.contoured_ground = (r.read_u8()? as i32) * 256,
-            82 => {
-                let _ = r.read_u16()?;
-            }
+            82 => def.map_area_id = r.read_u16()? as i32,
             89 | 90 | 94 => {}
             91 => {
                 let _ = r.read_u8()?;
@@ -272,6 +284,84 @@ pub fn decode_object(id: u32, bytes: &[u8]) -> Result<ObjectDef> {
             102 => skip_entity_cond_subop(&mut r)?,
             249 => r.skip_params()?,
             _ => break, // Stop gracefully on unknown newer opcodes
+        }
+    }
+    if def.wall_or_door == -1 {
+        def.wall_or_door = if def.has_actions { 1 } else { 0 };
+    }
+    Ok(def)
+}
+
+/// Decoded OSRS Index 2 archive 35 (`WorldMapElement` / `AreaDefinition`) for circular minimap icons.
+#[derive(Debug, Clone)]
+pub struct AreaDef {
+    pub id: u32,
+    pub sprite_id: i32,
+    pub name: String,
+    pub draw_on_minimap: bool,
+}
+
+impl Default for AreaDef {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            sprite_id: -1,
+            name: String::new(),
+            draw_on_minimap: true,
+        }
+    }
+}
+
+pub fn decode_area(id: u32, bytes: &[u8]) -> Result<AreaDef> {
+    let mut def = AreaDef {
+        id,
+        ..Default::default()
+    };
+    let mut r = BinReader::new(bytes);
+    loop {
+        let op = r.read_u8()?;
+        if op == 0 {
+            break;
+        }
+        match op {
+            1 => def.sprite_id = r.read_big_smart2()?,
+            2 | 18 | 25 => {
+                let _ = r.read_big_smart2()?;
+            }
+            3 => def.name = r.read_string()?,
+            4 | 5 => {
+                let _ = r.read_u24()?;
+            }
+            6 | 8 | 28 | 29 | 30 => {
+                let _ = r.read_u8()?;
+            }
+            7 => {
+                let flags = r.read_u8()?;
+                if (flags & 1) == 0 {
+                    def.draw_on_minimap = false;
+                }
+            }
+            10..=14 | 17 => {
+                let _ = r.read_string()?;
+            }
+            15 => {
+                let n = r.read_u8()? as usize;
+                r.skip(n * 4)?;
+                let _ = r.read_i32()?;
+                let m = r.read_u8()? as usize;
+                r.skip(m * 4)?;
+                r.skip(n)?;
+            }
+            16 => {}
+            19 => {
+                let _ = r.read_u16()?;
+            }
+            21 | 22 => {
+                let _ = r.read_i32()?;
+            }
+            23 => r.skip(3)?,
+            24 => r.skip(4)?,
+            _ => break,
         }
     }
     Ok(def)
