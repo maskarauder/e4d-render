@@ -167,6 +167,26 @@ impl Rect {
             h: (y1 - y0).max(0),
         }
     }
+
+    #[inline]
+    fn contains_f(self, px: f32, py: f32) -> bool {
+        px >= self.x as f32
+            && py >= self.y as f32
+            && px <= (self.x + self.w) as f32
+            && py <= (self.y + self.h) as f32
+    }
+}
+
+/// Captured original-canvas -> destination-framebuffer widget rects from a single HUD frame,
+/// used to project `osrs.click` indicators onto the exact scaled/anchored HUD element.
+#[derive(Default)]
+pub struct HudClickLayout {
+    canvas_w: i32,
+    canvas_h: i32,
+    /// Rendered component rects `(group_id, orig_canvas_rect, dst_fb_rect)` in draw order.
+    widgets: Vec<(u32, Rect, Rect)>,
+    /// Mounted interface group rects `group_id -> (orig_canvas_rect, dst_fb_rect)`.
+    groups: HashMap<u32, (Rect, Rect)>,
 }
 
 type ItemIconCache = Mutex<HashMap<(u32, u8), Option<Arc<SpriteFrame>>>>;
@@ -433,9 +453,10 @@ impl HudRenderer {
         actor_positions: &HashMap<&str, [f32; 3]>,
         cam_yaw_2048: f32,
         t: f64,
-    ) {
+    ) -> HudClickLayout {
+        let mut click_layout = HudClickLayout::default();
         if self.snapshots.is_empty() {
-            return;
+            return click_layout;
         }
         let idx = self.snapshots.partition_point(|(st, _)| *st <= t);
         let state = if idx == 0 {
@@ -456,13 +477,18 @@ impl HudRenderer {
                     .find(|id| state.groups.contains_key(id))
             });
         let Some(root_group_id) = root_id else {
-            return;
+            return click_layout;
         };
 
         let vw = fb.width as i32;
         let vh = fb.height as i32;
         let cw = state.canvas_w.max(1);
         let ch = state.canvas_h.max(1);
+        click_layout.canvas_w = cw;
+        click_layout.canvas_h = ch;
+
+        // Only record widget hit rects on frames with an active click indicator.
+        let record_click_layout = has_active_click(rec, t);
 
         // Uniform HUD scale so tall panels fit cleanly on 960x540 while anchoring to screen edges.
         let scale = (vh as f32 / ch as f32).min(vw as f32 / cw as f32).min(1.0);
@@ -491,6 +517,12 @@ impl HudRenderer {
             w: vw,
             h: vh,
         };
+        let orig_root_rect = Rect {
+            x: 0,
+            y: 0,
+            w: cw,
+            h: ch,
+        };
         let mut ctx = DrawCtx {
             fb,
             rec,
@@ -506,16 +538,90 @@ impl HudRenderer {
             mounted: &mounted,
             scale,
             item_icons: &self.item_icons,
+            click_layout: record_click_layout.then_some(&mut click_layout),
         };
 
         draw_group(
             &mut ctx,
             root_group_id,
             screen_rect,
-            (cw, ch),
+            orig_root_rect,
             screen_rect,
             0,
         );
+        click_layout
+    }
+
+    /// Reconstruct widget layout rects at timestamp `t` (without rasterizing) when mapping a click
+    /// on a modal interface (e.g. quest scroll Close button) that closed immediately after the click.
+    fn compute_click_layout_at(&self, t: f64, vw: i32, vh: i32) -> HudClickLayout {
+        let mut layout = HudClickLayout::default();
+        if self.snapshots.is_empty() {
+            return layout;
+        }
+        let idx = self.snapshots.partition_point(|(st, _)| *st <= t);
+        let state = if idx == 0 {
+            &self.snapshots[0].1
+        } else {
+            &self.snapshots[idx - 1].1
+        };
+        let root_id = state
+            .groups
+            .values()
+            .find(|g| g.parent == Some(-1))
+            .map(|g| g.group)
+            .or_else(|| {
+                [164u32, 161, 548]
+                    .into_iter()
+                    .find(|id| state.groups.contains_key(id))
+            });
+        let Some(root_group_id) = root_id else {
+            return layout;
+        };
+        let cw = state.canvas_w.max(1);
+        let ch = state.canvas_h.max(1);
+        layout.canvas_w = cw;
+        layout.canvas_h = ch;
+        let scale = (vh as f32 / ch as f32).min(vw as f32 / cw as f32).min(1.0);
+        let mut mounted: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        for g in state.groups.values() {
+            if g.withheld {
+                continue;
+            }
+            if let Some(p) = g.parent {
+                if p >= 0 {
+                    let pg = ((p as u32) >> 16) & 0xFFFF;
+                    let pk = (p as u32) & 0xFFFF;
+                    mounted.entry((pg, pk)).or_default().push(g.group);
+                }
+            }
+        }
+        for list in mounted.values_mut() {
+            list.sort_unstable();
+        }
+        let screen_rect = Rect {
+            x: 0,
+            y: 0,
+            w: vw,
+            h: vh,
+        };
+        let orig_root = Rect {
+            x: 0,
+            y: 0,
+            w: cw,
+            h: ch,
+        };
+        collect_group_layout(
+            state,
+            &mounted,
+            scale,
+            root_group_id,
+            screen_rect,
+            orig_root,
+            0,
+            &mut layout,
+        );
+        layout
     }
 
     /// Render supplementary 3D-Recorder HUD overlays:
@@ -527,6 +633,7 @@ impl HudRenderer {
         fb: &mut FrameBuffer,
         rec: &Recording,
         assets: &AssetStore,
+        click_layout: &HudClickLayout,
         t: f64,
     ) {
         if !rec.boss_hp.is_empty() {
@@ -536,7 +643,7 @@ impl HudRenderer {
             render_chatbox_overlay(fb, rec, assets, t, !self.has_widgets());
         }
         if !rec.clicks.is_empty() {
-            render_click_indicators(fb, rec, t);
+            render_click_indicators(self, fb, rec, click_layout, t);
         }
     }
 
@@ -573,6 +680,7 @@ struct DrawCtx<'a> {
     mounted: &'a HashMap<(u32, u32), Vec<u32>>,
     scale: f32,
     item_icons: &'a ItemIconCache,
+    click_layout: Option<&'a mut HudClickLayout>,
 }
 
 /// Resolve smoothly interpolated floating-point `(at, alpha)` for a visible widget component,
@@ -714,7 +822,7 @@ fn draw_group(
     ctx: &mut DrawCtx<'_>,
     group_id: u32,
     host_rect: Rect,
-    host_orig_size: (i32, i32),
+    host_orig_rect: Rect,
     clip: Rect,
     depth: u8,
 ) {
@@ -726,6 +834,9 @@ fn draw_group(
     };
     if group.withheld {
         return;
+    }
+    if let Some(ref mut layout) = ctx.click_layout {
+        layout.groups.insert(group_id, (host_orig_rect, host_rect));
     }
 
     // Build parent -> children adjacency list preserving exact draw order from `group.comps`.
@@ -756,11 +867,146 @@ fn draw_group(
             idx,
             &children_of,
             host_rect,
-            host_orig_size,
+            host_orig_rect,
             [0, 0],
             clip,
             depth,
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_group_layout(
+    state: &HudState,
+    mounted: &HashMap<(u32, u32), Vec<u32>>,
+    scale: f32,
+    group_id: u32,
+    host_rect: Rect,
+    host_orig_rect: Rect,
+    depth: u8,
+    out: &mut HudClickLayout,
+) {
+    if depth > 12 {
+        return;
+    }
+    let Some(group) = state.groups.get(&group_id) else {
+        return;
+    };
+    if group.withheld {
+        return;
+    }
+    out.groups.insert(group_id, (host_orig_rect, host_rect));
+
+    let mut roots: Vec<usize> = Vec::new();
+    let mut children_of: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, c) in group.comps.iter().enumerate() {
+        if c.d.is_some() {
+            children_of.entry(c.k).or_default().push(i);
+        } else if let Some(pk) = c.parent {
+            if pk >= 0 && group.index.contains_key(&(pk as u32, None)) {
+                children_of.entry(pk as u32).or_default().push(i);
+            } else {
+                roots.push(i);
+            }
+        } else {
+            roots.push(i);
+        }
+    }
+    for idx in roots {
+        collect_comp_layout(
+            state,
+            mounted,
+            scale,
+            group,
+            idx,
+            &children_of,
+            host_rect,
+            host_orig_rect,
+            [0, 0],
+            depth,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_comp_layout(
+    state: &HudState,
+    mounted: &HashMap<(u32, u32), Vec<u32>>,
+    scale: f32,
+    group: &WidgetGroupState,
+    idx: usize,
+    children_of: &HashMap<u32, Vec<usize>>,
+    parent_rect: Rect,
+    parent_orig_rect: Rect,
+    parent_scroll: [i32; 2],
+    depth: u8,
+    out: &mut HudClickLayout,
+) {
+    let comp = &group.comps[idx];
+    if comp.hidden {
+        return;
+    }
+    let at_f = [
+        comp.at[0] as f32,
+        comp.at[1] as f32,
+        comp.at[2] as f32,
+        comp.at[3] as f32,
+    ];
+    let parent_orig_sz = (parent_orig_rect.w.max(1), parent_orig_rect.h.max(1));
+    let rect = anchor_rect_f(at_f, parent_rect, parent_orig_sz, parent_scroll, scale);
+    let orig_rect = Rect {
+        x: parent_orig_rect.x + comp.at[0] - parent_scroll[0],
+        y: parent_orig_rect.y + comp.at[1] - parent_scroll[1],
+        w: comp.at[2],
+        h: comp.at[3],
+    };
+    if orig_rect.w > 0
+        && orig_rect.h > 0
+        && rect.w > 0
+        && rect.h > 0
+        && !(orig_rect.w >= out.canvas_w - 12 && orig_rect.h >= out.canvas_h - 12)
+    {
+        out.widgets.push((group.group, orig_rect, rect));
+    }
+    if comp.comp_type == 0 && comp.d.is_none() {
+        let child_orig = Rect {
+            x: orig_rect.x,
+            y: orig_rect.y,
+            w: orig_rect.w.max(1),
+            h: orig_rect.h.max(1),
+        };
+        if let Some(kids) = children_of.get(&comp.k) {
+            for &kid_idx in kids {
+                collect_comp_layout(
+                    state,
+                    mounted,
+                    scale,
+                    group,
+                    kid_idx,
+                    children_of,
+                    rect,
+                    child_orig,
+                    comp.scroll,
+                    depth + 1,
+                    out,
+                );
+            }
+        }
+        if let Some(sub_groups) = mounted.get(&(group.group, comp.k)) {
+            for &sg in sub_groups {
+                collect_group_layout(
+                    state,
+                    mounted,
+                    scale,
+                    sg,
+                    rect,
+                    child_orig,
+                    depth + 1,
+                    out,
+                );
+            }
+        }
     }
 }
 
@@ -855,12 +1101,13 @@ fn draw_comp(
     idx: usize,
     children_of: &HashMap<u32, Vec<usize>>,
     parent_rect: Rect,
-    parent_orig_size: (i32, i32),
+    parent_orig_rect: Rect,
     parent_scroll: [i32; 2],
     clip: Rect,
     depth: u8,
 ) {
     let raw_comp = &group.comps[idx];
+    let parent_orig_size = (parent_orig_rect.w.max(1), parent_orig_rect.h.max(1));
     let Some((comp, at_f, eff_alpha)) = resolve_smooth_comp(
         ctx.comp_tracks,
         group.group,
@@ -880,7 +1127,7 @@ fn draw_comp(
         eff_alpha,
         children_of,
         parent_rect,
-        parent_orig_size,
+        parent_orig_rect,
         parent_scroll,
         clip,
         depth,
@@ -896,12 +1143,29 @@ fn draw_resolved_comp(
     eff_alpha: u8,
     children_of: &HashMap<u32, Vec<usize>>,
     parent_rect: Rect,
-    parent_orig_size: (i32, i32),
+    parent_orig_rect: Rect,
     parent_scroll: [i32; 2],
     clip: Rect,
     depth: u8,
 ) {
+    let parent_orig_size = (parent_orig_rect.w.max(1), parent_orig_rect.h.max(1));
     let rect = anchor_rect_f(at_f, parent_rect, parent_orig_size, parent_scroll, ctx.scale);
+    let comp_orig_rect = Rect {
+        x: parent_orig_rect.x + (at_f[0] - parent_scroll[0] as f32).round() as i32,
+        y: parent_orig_rect.y + (at_f[1] - parent_scroll[1] as f32).round() as i32,
+        w: at_f[2].round() as i32,
+        h: at_f[3].round() as i32,
+    };
+    if let Some(ref mut layout) = ctx.click_layout {
+        if comp_orig_rect.w > 0
+            && comp_orig_rect.h > 0
+            && rect.w > 0
+            && rect.h > 0
+            && !(comp_orig_rect.w >= layout.canvas_w - 12 && comp_orig_rect.h >= layout.canvas_h - 12)
+        {
+            layout.widgets.push((group.group, comp_orig_rect, rect));
+        }
+    }
     let opacity = 255u8.saturating_sub(eff_alpha);
 
     match comp.comp_type {
@@ -913,7 +1177,12 @@ fn draw_resolved_comp(
             } else {
                 clip
             };
-            let orig_sz = (comp.at[2].max(1), comp.at[3].max(1));
+            let child_orig_rect = Rect {
+                x: comp_orig_rect.x,
+                y: comp_orig_rect.y,
+                w: comp.at[2].max(1),
+                h: comp.at[3].max(1),
+            };
 
             // Draw static/dynamic children of this layer
             if comp.d.is_none() {
@@ -931,7 +1200,7 @@ fn draw_resolved_comp(
                             kid_idx,
                             children_of,
                             rect,
-                            orig_sz,
+                            child_orig_rect,
                             comp.scroll,
                             child_clip,
                             depth + 1,
@@ -952,7 +1221,7 @@ fn draw_resolved_comp(
                                 comp.k,
                                 Some(d),
                                 None,
-                                orig_sz.1,
+                                child_orig_rect.h,
                                 ctx.t,
                             ) {
                                 draw_resolved_comp(
@@ -963,7 +1232,7 @@ fn draw_resolved_comp(
                                     salpha,
                                     children_of,
                                     rect,
-                                    orig_sz,
+                                    child_orig_rect,
                                     comp.scroll,
                                     child_clip,
                                     depth + 1,
@@ -975,7 +1244,7 @@ fn draw_resolved_comp(
                 // Draw any mounted child interface groups attached to `(group.group, comp.k)`
                 if let Some(sub_groups) = ctx.mounted.get(&(group.group, comp.k)) {
                     for &sg in sub_groups {
-                        draw_group(ctx, sg, rect, orig_sz, child_clip, depth + 1);
+                        draw_group(ctx, sg, rect, child_orig_rect, child_clip, depth + 1);
                     }
                 }
             }
@@ -1727,14 +1996,14 @@ fn resolve_at_color_tag(tag: &str, default_col: [u8; 3]) -> Option<[u8; 3]> {
         "red" | "lre" | "mes_hl_red" => Some([235, 65, 65]),
         "dre" => Some([180, 35, 35]),
         "gre" | "gr1" | "gr2" | "gr3" | "mes_hl_green" => Some([85, 225, 95]),
-        "blu" | "dbl" | "mes_hl_blue" => Some([95, 165, 255]),
+        "blu" | "dbl" | "mes_hl_blue" | "q_mes" => Some([120, 185, 255]),
         "cya" => Some([80, 235, 235]),
         "yel" | "mes_hl_yellow" => Some([255, 235, 80]),
         "or1" | "or2" | "or3" | "mes_hl_orange" => Some([255, 165, 60]),
         "mag" | "pur" | "mes_hl_purple" => Some([210, 115, 245]),
         "whi" => Some([255, 255, 255]),
         "bla" | "str" | "col" => Some(default_col),
-        _ if lower.starts_with("mes_hl_") => Some([245, 130, 90]),
+        _ if lower.starts_with("mes_") || lower.ends_with("_mes") => Some([245, 195, 110]),
         _ => None,
     }
 }
@@ -2126,15 +2395,138 @@ fn apply_widget_event(state: &mut HudState, ev: &WidgetEvent) {
     }
 }
 
-fn render_click_indicators(fb: &mut FrameBuffer, rec: &Recording, t: f64) {
-    const MAX_AGE: f64 = 0.42;
-    let start = rec.clicks.partition_point(|c| c.t < t - MAX_AGE);
+const CLICK_MAX_AGE: f64 = 0.42;
+
+fn has_active_click(rec: &Recording, t: f64) -> bool {
+    if rec.clicks.is_empty() {
+        return false;
+    }
+    let start = rec.clicks.partition_point(|c| c.t < t - CLICK_MAX_AGE);
+    let end = rec.clicks.partition_point(|c| c.t <= t);
+    start < end
+}
+
+fn map_point_in_rect(px: f32, py: f32, orig: Rect, dst: Rect) -> (f32, f32) {
+    let u = (px - orig.x as f32) / orig.w.max(1) as f32;
+    let v = (py - orig.y as f32) / orig.h.max(1) as f32;
+    (dst.x as f32 + u * dst.w as f32, dst.y as f32 + v * dst.h as f32)
+}
+
+fn map_widget_click_in_layout(
+    group: u32,
+    raw_x: f32,
+    raw_y: f32,
+    layout: &HudClickLayout,
+) -> Option<(f32, f32)> {
+    // Prefer the tightest (smallest-area) rendered widget in `group` containing `(raw_x, raw_y)`
+    // so clicks on inventory slots, stone tabs, minimap orbs, or close buttons map sub-pixel accurately.
+    let mut best: Option<(i64, Rect, Rect)> = None;
+    for &(wg, orig, dst) in layout.widgets.iter().rev() {
+        if wg == group && orig.contains_f(raw_x, raw_y) {
+            let area = (orig.w as i64) * (orig.h as i64);
+            if best.map(|(ba, _, _)| area < ba).unwrap_or(true) {
+                best = Some((area, orig, dst));
+            }
+        }
+    }
+    if let Some((_, orig, dst)) = best {
+        return Some(map_point_in_rect(raw_x, raw_y, orig, dst));
+    }
+    // Fall back to the mounted group's own container rect (excluding full-canvas root groups).
+    if let Some(&(orig, dst)) = layout.groups.get(&group) {
+        if orig.w > 0
+            && orig.h > 0
+            && !(orig.w >= layout.canvas_w - 12 && orig.h >= layout.canvas_h - 12)
+        {
+            return Some(map_point_in_rect(raw_x, raw_y, orig, dst));
+        }
+    }
+    None
+}
+
+/// Map a recorded `osrs.click` coordinate onto the output `FrameBuffer` pixel position:
+/// - Widget clicks map through the rendered (or click-time) HUD widget rect so right/bottom-anchored
+///   panels (inventory, tabs, orbs) and centered modals line up regardless of aspect-ratio differences.
+/// - 3D world clicks map through the exact height-scaled 3D camera viewport projection.
+fn map_click_to_fb(
+    hud: &HudRenderer,
+    c: &crate::e4d::ClickEvent,
+    rec: &Recording,
+    layout: &HudClickLayout,
+    fb_w: usize,
+    fb_h: usize,
+) -> (i32, i32) {
+    let cw = c.canvas_w.max(1) as f32;
+    let ch = c.canvas_h.max(1) as f32;
+    let vw = fb_w as f32;
+    let vh = fb_h as f32;
+
+    if let Some(g) = c.group {
+        if let Some((x, y)) = map_widget_click_in_layout(g, c.raw_x, c.raw_y, layout) {
+            return (x.round() as i32, y.round() as i32);
+        }
+        // If a modal closed right after clicking it (e.g. quest scroll Close), probe layout at `c.t`.
+        let click_time_layout = hud.compute_click_layout_at(c.t, fb_w as i32, fb_h as i32);
+        if let Some((x, y)) = map_widget_click_in_layout(g, c.raw_x, c.raw_y, &click_time_layout) {
+            return (x.round() as i32, y.round() as i32);
+        }
+        // Edge-anchored fallback matching `anchor_rect_f` if widget layout wasn't recorded.
+        let scale = (vh / ch).min(vw / cw).min(1.0);
+        let cx = if c.raw_x > cw * 0.62 {
+            vw - (cw - c.raw_x) * scale
+        } else if c.raw_x < cw * 0.38 {
+            c.raw_x * scale
+        } else {
+            vw * 0.5 + (c.raw_x - cw * 0.5) * scale
+        };
+        let cy = if c.raw_y > ch * 0.62 {
+            vh - (ch - c.raw_y) * scale
+        } else if c.raw_y < ch * 0.38 {
+            c.raw_y * scale
+        } else {
+            vh * 0.5 + (c.raw_y - ch * 0.5) * scale
+        };
+        return (cx.round() as i32, cy.round() as i32);
+    }
+
+    // 3D world click: `SceneRenderer::camera_at` scales focal length uniformly by `vh / viewport_h`
+    // centered on `(vw/2, vh/2)`.
+    if let Some(cam) = rec.sample_camera(c.t) {
+        if cam.viewport_w > 50.0 && cam.viewport_h > 50.0 {
+            let vp_w = cam.viewport_w as f32;
+            let vp_h = cam.viewport_h as f32;
+            let scale_3d = vh / vp_h;
+            // Fixed mode renders its 3D viewport inset at `(4, 4)`; Resizable fills `(0, 0, cw, ch)`.
+            let (vp_cx, vp_cy) = if vp_w < cw - 40.0 && vp_h < ch - 40.0 {
+                (4.0 + vp_w * 0.5, 4.0 + vp_h * 0.5)
+            } else {
+                (cw * 0.5, ch * 0.5)
+            };
+            let cx = vw * 0.5 + (c.raw_x - vp_cx) * scale_3d;
+            let cy = vh * 0.5 + (c.raw_y - vp_cy) * scale_3d;
+            return (cx.round() as i32, cy.round() as i32);
+        }
+    }
+
+    let scale_3d = vh / ch;
+    let cx = vw * 0.5 + (c.raw_x - cw * 0.5) * scale_3d;
+    let cy = vh * 0.5 + (c.raw_y - ch * 0.5) * scale_3d;
+    (cx.round() as i32, cy.round() as i32)
+}
+
+fn render_click_indicators(
+    hud: &HudRenderer,
+    fb: &mut FrameBuffer,
+    rec: &Recording,
+    click_layout: &HudClickLayout,
+    t: f64,
+) {
+    let start = rec.clicks.partition_point(|c| c.t < t - CLICK_MAX_AGE);
     let end = rec.clicks.partition_point(|c| c.t <= t);
     for c in &rec.clicks[start..end] {
         let age = (t - c.t) as f32;
         if (0.0..=0.42).contains(&age) {
-            let cx = (c.norm_x * fb.width as f32).round() as i32;
-            let cy = (c.norm_y * fb.height as f32).round() as i32;
+            let (cx, cy) = map_click_to_fb(hud, c, rec, click_layout, fb.width, fb.height);
             fb.draw_click_indicator(cx, cy, age, c.is_action);
         }
     }
@@ -2225,6 +2617,164 @@ fn render_boss_hp_bar(fb: &mut FrameBuffer, rec: &Recording, assets: &AssetStore
     }
 }
 
+/// Format an `osrs.chatbox` entry into colored OSRS text lines:
+/// - Strips numeric skill-ID prefixes (e.g. `24|Check the <col=ef1020>skill guide</col>...`)
+/// - Formats NPC/player dialogue `Speaker|Message` as `Speaker: Message` with a distinct speaker tint
+/// - Resolves `<col=...>`, `</col>`, and `@tag@` color macros (including `@q_mes@`).
+fn format_chatbox_spans(raw: &str, base_col: [u8; 3]) -> Vec<Vec<(String, [u8; 3])>> {
+    if let Some((prefix, rest)) = raw.split_once('|') {
+        let p = prefix.trim();
+        let body = rest.trim_start();
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            return parse_osrs_text_lines(body, base_col);
+        }
+        if !p.is_empty() && p.len() <= 36 && !p.contains('<') && !p.contains('@') {
+            let speaker_col = if p.eq_ignore_ascii_case("You") {
+                [155, 210, 255]
+            } else {
+                [255, 215, 110]
+            };
+            let mut parsed = parse_osrs_text_lines(body, base_col);
+            if parsed.is_empty() {
+                parsed.push(Vec::new());
+            }
+            parsed[0].insert(0, (format!("{}: ", p), speaker_col));
+            return parsed;
+        }
+    }
+    parse_osrs_text_lines(raw, base_col)
+}
+
+/// Word-wrap a single colored span line to fit within `max_w` pixels using `font`.
+fn wrap_colored_spans(
+    spans: &[(String, [u8; 3])],
+    font: &OsrsFont,
+    max_w: i32,
+) -> Vec<Vec<(String, [u8; 3])>> {
+    let max_w = max_w.max(40);
+    // Split spans into alternating word/space tokens while preserving exact colors.
+    let mut tokens: Vec<(String, [u8; 3], bool)> = Vec::new();
+    for (txt, col) in spans {
+        let mut cur = String::new();
+        let mut cur_ws: Option<bool> = None;
+        for ch in txt.chars() {
+            let is_ws = ch.is_whitespace();
+            if cur_ws == Some(is_ws) {
+                cur.push(ch);
+            } else {
+                if !cur.is_empty() {
+                    tokens.push((std::mem::take(&mut cur), *col, cur_ws.unwrap_or(false)));
+                }
+                cur.push(ch);
+                cur_ws = Some(is_ws);
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push((cur, *col, cur_ws.unwrap_or(false)));
+        }
+    }
+
+    let mut out: Vec<Vec<(String, [u8; 3])>> = vec![Vec::new()];
+    let mut line_w = 0i32;
+
+    let push_span = |line: &mut Vec<(String, [u8; 3])>, text: &str, col: [u8; 3]| {
+        if let Some(last) = line.last_mut() {
+            if last.1 == col {
+                last.0.push_str(text);
+                return;
+            }
+        }
+        line.push((text.to_string(), col));
+    };
+
+    for (tok, col, is_ws) in tokens {
+        let tok_w = font.string_width(&tok);
+        if is_ws {
+            if line_w == 0 {
+                continue;
+            }
+            if line_w + tok_w <= max_w {
+                push_span(out.last_mut().unwrap(), &tok, col);
+                line_w += tok_w;
+            } else {
+                out.push(Vec::new());
+                line_w = 0;
+            }
+            continue;
+        }
+        if line_w > 0 && line_w + tok_w > max_w {
+            out.push(Vec::new());
+            line_w = 0;
+        }
+        if tok_w <= max_w {
+            push_span(out.last_mut().unwrap(), &tok, col);
+            line_w += tok_w;
+        } else {
+            // Single over-long token: break cleanly by character width.
+            let mut piece = String::new();
+            let mut pw = 0i32;
+            for ch in tok.chars() {
+                let cw = font
+                    .advances
+                    .get(ch as usize)
+                    .copied()
+                    .unwrap_or(5) as i32;
+                if pw > 0 && line_w + pw + cw > max_w {
+                    push_span(out.last_mut().unwrap(), &piece, col);
+                    piece.clear();
+                    pw = 0;
+                    out.push(Vec::new());
+                    line_w = 0;
+                }
+                piece.push(ch);
+                pw += cw;
+            }
+            if !piece.is_empty() {
+                push_span(out.last_mut().unwrap(), &piece, col);
+                line_w += pw;
+            }
+        }
+    }
+
+    out.retain(|l| !l.is_empty());
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_osrs_span_line(
+    fb: &mut FrameBuffer,
+    font: &OsrsFont,
+    spans: &[(String, [u8; 3])],
+    x: i32,
+    y: i32,
+    clip: Rect,
+    shadow: bool,
+    opacity: u8,
+) {
+    let b = clip.intersect(Rect {
+        x: 0,
+        y: 0,
+        w: fb.width as i32,
+        h: fb.height as i32,
+    });
+    if b.w <= 0 || b.h <= 0 || opacity == 0 {
+        return;
+    }
+    let mut cx = x;
+    for (txt, col) in spans {
+        for ch in txt.bytes() {
+            let idx = ch as usize;
+            if let Some(g) = font.glyphs.get(idx) {
+                if shadow {
+                    draw_glyph_clipped(fb, g, cx + 1, y + 1, b, [0, 0, 0], opacity);
+                }
+                draw_glyph_clipped(fb, g, cx, y, b, *col, opacity);
+            }
+            cx += font.advances[idx] as i32;
+        }
+    }
+}
+
 fn render_chatbox_overlay(
     fb: &mut FrameBuffer,
     rec: &Recording,
@@ -2236,26 +2786,55 @@ fn render_chatbox_overlay(
     if end == 0 {
         return;
     }
-    let mut lines: Vec<&crate::e4d::ChatboxLine> = Vec::with_capacity(5);
+    let mut recent: Vec<&crate::e4d::ChatboxLine> = Vec::with_capacity(6);
     for line in rec.chatbox[..end].iter().rev() {
         if t - line.t > 25.0 {
             break;
         }
-        lines.push(line);
-        if lines.len() >= 5 {
+        recent.push(line);
+        if recent.len() >= 6 {
             break;
         }
     }
-    if lines.is_empty() {
+    if recent.is_empty() {
         return;
     }
-    lines.reverse();
+    recent.reverse();
 
     let vw = fb.width as i32;
     let vh = fb.height as i32;
-    let box_w = 430.min(vw - 240).max(200);
+    let box_w = 460.min(vw - 240).max(220);
+    let inner_w = box_w - 14;
     let line_h = 13;
-    let box_h = (lines.len() as i32) * line_h + 10;
+    const MAX_VISUAL_LINES: usize = 6;
+
+    let font = assets.font(494);
+    let mut wrapped_lines: Vec<Vec<(String, [u8; 3])>> = Vec::with_capacity(MAX_VISUAL_LINES + 2);
+    for line in &recent {
+        let base_col = match line.kind.as_str() {
+            "public" | "PUBLICCHAT" => [145, 200, 255],
+            "clan" | "friendschat" | "CLAN_CHAT" => [165, 240, 170],
+            "broadcast" | "BROADCAST" => [255, 205, 95],
+            _ => [235, 232, 224],
+        };
+        let logical_lines = format_chatbox_spans(&line.text, base_col);
+        for spans in logical_lines {
+            if let Some(ref f) = font {
+                wrapped_lines.extend(wrap_colored_spans(&spans, f, inner_w));
+            } else {
+                wrapped_lines.push(spans);
+            }
+        }
+    }
+    if wrapped_lines.is_empty() {
+        return;
+    }
+    if wrapped_lines.len() > MAX_VISUAL_LINES {
+        let drop_n = wrapped_lines.len() - MAX_VISUAL_LINES;
+        wrapped_lines.drain(0..drop_n);
+    }
+
+    let box_h = (wrapped_lines.len() as i32) * line_h + 10;
     let x0 = 10;
     let bottom_pad = if above_simple_hud_bar { 46 } else { 10 };
     let y0 = (vh - box_h - bottom_pad).max(8);
@@ -2269,34 +2848,14 @@ fn render_chatbox_overlay(
         w: box_w - 8,
         h: box_h - 4,
     };
-    let font = assets.font(494);
-    for (i, line) in lines.iter().enumerate() {
+    for (i, spans) in wrapped_lines.iter().enumerate() {
         let ly = y0 + 5 + (i as i32) * line_h;
-        let col = match line.kind.as_str() {
-            "public" | "PUBLICCHAT" => [145, 200, 255],
-            "clan" | "friendschat" | "CLAN_CHAT" => [165, 240, 170],
-            "broadcast" | "BROADCAST" => [255, 205, 95],
-            _ => [235, 232, 224],
-        };
         if let Some(ref f) = font {
-            draw_osrs_widget_text(
-                fb,
-                f,
-                &line.text,
-                Rect {
-                    x: x0 + 6,
-                    y: ly,
-                    w: box_w - 12,
-                    h: line_h,
-                },
-                clip,
-                col,
-                [0, 0, 0],
-                true,
-                255,
-            );
+            draw_osrs_span_line(fb, f, spans, x0 + 6, ly, clip, true, 255);
         } else {
-            let trimmed: String = line.text.chars().take(((box_w - 12) / 6) as usize).collect();
+            let plain: String = spans.iter().map(|(s, _)| s.as_str()).collect();
+            let col = spans.first().map(|(_, c)| *c).unwrap_or([235, 232, 224]);
+            let trimmed: String = plain.chars().take((inner_w / 6).max(1) as usize).collect();
             fb.draw_text_5x7(x0 + 6, ly + 2, &trimmed, 1, col);
         }
     }
@@ -2410,5 +2969,126 @@ mod tests {
         };
         // Stationary tooltip must NOT synthesize an entry glide before t=4.8s.
         assert!(resolve_smooth_comp(&tracks, 122, 25, Some(2), Some(&hidden_cur), 182, 4.5).is_none());
+    }
+
+    #[test]
+    fn format_chatbox_spans_handles_speakers_skill_prefix_and_q_mes() {
+        let base = [235, 232, 224];
+        // 1. NPC dialogue `Speaker|Message` becomes `Speaker: Message` with gold speaker tint
+        let npc = format_chatbox_spans("Farmer Bea|Can probably sell 'em.", base);
+        assert_eq!(npc.len(), 1);
+        assert_eq!(npc[0][0].0, "Farmer Bea: ");
+        assert_eq!(npc[0][0].1, [255, 215, 110]);
+        assert_eq!(npc[0][1].0, "Can probably sell 'em.");
+
+        // 2. Numeric skill-ID prefix `24|...` is stripped cleanly
+        let lvl = format_chatbox_spans(
+            "24|Check the <col=ef1020>skill guide</col> to see!",
+            base,
+        );
+        let joined: String = lvl[0].iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(joined, "Check the skill guide to see!");
+        assert_eq!(lvl[0][1].1, [0xef, 0x10, 0x20]);
+
+        // 3. `@q_mes@` quest tag is styled and stripped (never rendered literally)
+        let quest = format_chatbox_spans(
+            "Congratulations, you've completed a quest: @q_mes@The Birds and the Wasps</col>",
+            base,
+        );
+        let qtext: String = quest[0].iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            qtext,
+            "Congratulations, you've completed a quest: The Birds and the Wasps"
+        );
+        assert_eq!(quest[0][1].1, [120, 185, 255]);
+    }
+
+    #[test]
+    fn map_click_to_fb_aligns_right_anchored_inventory_and_3d_world() {
+        let hud = HudRenderer::empty();
+        let rec = Recording::load_from_bytes(
+            b"{\"type\":\"mccr.header\",\"format\":\"mccr/0.1\",\"osrs\":{\"cache_revision\":243}}\n\
+              {\"type\":\"osrs.camera\",\"elapsed_s\":0.0,\"payload\":{\"camera\":[3314.5,3369.9,1766.0,0.0,240.0,424,768,624]}}\n",
+            64 * 1024,
+        )
+        .unwrap();
+
+        // 1. Inventory click (group 149) on 768x624 -> 960x540 using actual anchored container rect
+        let mut layout = HudClickLayout {
+            canvas_w: 768,
+            canvas_h: 624,
+            widgets: Vec::new(),
+            groups: HashMap::new(),
+        };
+        // Side panel on 768x624 anchored to right-bottom of 960x540 (scale = 540/624 = 0.86538),
+        // with inventory container (group 149) nested inside at local (18, 40, 190, 261).
+        let scale = 540.0 / 624.0;
+        let dst_panel = anchor_rect_f(
+            [537.0, 250.0, 231.0, 374.0],
+            Rect { x: 0, y: 0, w: 960, h: 540 },
+            (768, 624),
+            [0, 0],
+            scale,
+        );
+        let dst_inv = anchor_rect_f(
+            [18.0, 40.0, 190.0, 261.0],
+            dst_panel,
+            (231, 374),
+            [0, 0],
+            scale,
+        );
+        let orig_inv = Rect { x: 555, y: 290, w: 190, h: 261 };
+        layout.groups.insert(149, (orig_inv, dst_inv));
+        let inv_click = crate::e4d::ClickEvent {
+            t: 5.0,
+            norm_x: 684.0 / 768.0,
+            norm_y: 377.0 / 624.0,
+            raw_x: 684.0,
+            raw_y: 377.0,
+            canvas_w: 768,
+            canvas_h: 624,
+            group: Some(149),
+            is_action: true,
+        };
+        let (ix, iy) = map_click_to_fb(&hud, &inv_click, &rec, &layout, 960, 540);
+        // Should land inside right-anchored inventory (~887, ~326), NOT naive 855!
+        assert!((ix - 887).abs() <= 2, "expected inventory click x~887, got {}", ix);
+        assert!((iy - 326).abs() <= 2, "expected inventory click y~326, got {}", iy);
+
+        // 2. 3D world click on Farmer Bea at (350, 307) on 768x624 -> 960x540:
+        //    cx = 480 + (350 - 384) * (540/624) = 450.6, cy = 270 + (307 - 312) * (540/624) = 265.7
+        let world_click = crate::e4d::ClickEvent {
+            t: 8.47,
+            norm_x: 350.0 / 768.0,
+            norm_y: 307.0 / 624.0,
+            raw_x: 350.0,
+            raw_y: 307.0,
+            canvas_w: 768,
+            canvas_h: 624,
+            group: None,
+            is_action: true,
+        };
+        let (wx, wy) = map_click_to_fb(&hud, &world_click, &rec, &layout, 960, 540);
+        assert!((wx - 451).abs() <= 1, "expected 3D world click x~451, got {}", wx);
+        assert!((wy - 266).abs() <= 1, "expected 3D world click y~266, got {}", wy);
+    }
+
+    #[test]
+    fn closed_widget_group_clears_fade_overlay_instead_of_lingering() {
+        let ndjson = concat!(
+            "{\"type\":\"mccr.header\",\"format\":\"mccr/0.1\",\"osrs\":{\"cache_revision\":243}}\n",
+            "{\"type\":\"osrs.widgets\",\"elapsed_s\":0.0,\"payload\":{\"canvas\":[768,624],\"resizable\":true}}\n",
+            "{\"type\":\"osrs.widgets\",\"elapsed_s\":0.0,\"payload\":{\"group\":174,\"whole\":true,\"parent\":10747905,\"c\":[{\"k\":2,\"type\":3,\"at\":[0,0,768,624],\"alpha\":107,\"filled\":true}]}}\n",
+            "{\"type\":\"osrs.widgets\",\"elapsed_s\":1.5,\"payload\":{\"group\":174,\"closed\":true}}\n"
+        );
+        let rec = Recording::load_from_bytes(ndjson.as_bytes(), 64 * 1024).unwrap();
+        let palette = crate::cache::defs::build_hsl_palette(0.75);
+        let hud = HudRenderer::build(&rec, &palette);
+        // Before close: Group 174 is active and un-withheld
+        let g_before = hud.snapshots[0].1.groups.get(&174).unwrap();
+        assert!(!g_before.withheld && !g_before.comps.is_empty());
+        // After closed:true at t=1.5s: Group 174 is cleared & withheld so black fade never lingers
+        let g_after = hud.snapshots.last().unwrap().1.groups.get(&174).unwrap();
+        assert!(g_after.withheld && g_after.comps.is_empty());
     }
 }

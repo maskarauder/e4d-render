@@ -2021,7 +2021,7 @@ impl<'a> SceneRenderer<'a> {
         }
 
         if self.show_hud {
-            if self.hud.has_widgets() {
+            let click_layout = if self.hud.has_widgets() {
                 let cam_yaw_2048 = (cam.sin_yaw.atan2(cam.cos_yaw)
                     * (2048.0 / std::f32::consts::TAU))
                     .rem_euclid(2048.0);
@@ -2033,13 +2033,15 @@ impl<'a> SceneRenderer<'a> {
                     &actor_positions,
                     cam_yaw_2048,
                     t,
-                );
+                )
             } else {
                 let title = self.rec.clip_title.as_deref().unwrap_or("3D Replay");
                 let hud = format!("{} | {} | {:.1}s", self.rec.player_name, title, t);
                 fb.draw_hud_bar(&hud);
-            }
-            self.hud.render_extra_overlays(&mut fb, self.rec, self.assets, t);
+                crate::hud::HudClickLayout::default()
+            };
+            self.hud
+                .render_extra_overlays(&mut fb, self.rec, self.assets, &click_layout, t);
         }
 
         fb.rgb

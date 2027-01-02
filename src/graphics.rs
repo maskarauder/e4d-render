@@ -302,8 +302,9 @@ impl ResolvedGraphicsProfile {
     }
 
     pub fn exposure_scale(&self) -> f32 {
-        // Map 117 HD brightness2 (0..50, default 20) to gentle exposure multiplier ~0.76..1.24.
-        (0.76 + (self.brightness_level.clamp(0.0, 50.0) / 50.0) * 0.48).clamp(0.7, 1.35)
+        // Map 117 HD brightness2 (0..50, default 20) so default 20 = 1.00x (matching real 117 HD),
+        // spanning ~0.78..1.33.
+        (0.78 + (self.brightness_level.clamp(0.0, 50.0) / 50.0) * 0.55).clamp(0.72, 1.40)
     }
 
     /// Resolve a `GraphicsConfig` against the user's local RuneLite profile and a recording timestamp.
@@ -1875,23 +1876,58 @@ fn build_scene_lighting(
     dome: Option<&SkyDome>,
     fog_rgb: [u8; 3],
 ) -> SceneLighting {
-    // Base environment ambient/directional terms (converted from 0..255 sRGB to linear).
+    // Base environment ambient/directional color tints.
+    // 117 HD stores artistic RGB tints (e.g. Winter [143, 202, 255] or Autumn HDR [296, 246, 177]).
+    // Passing them raw through `pow(2.4)` crushes warm channels (Red -> 0.27) and makes daytime snow
+    // and wooden/earth textures look dreary and dark. Normalize tint luminance to 1.0 and blend gently
+    // toward neutral white so environments keep their color character without darkening warm hues.
+    let norm_tint = |raw: [f32; 3], chroma_strength: f32| -> [f32; 3] {
+        let max_c = raw[0].max(raw[1]).max(raw[2]).max(1.0);
+        let n = [
+            (raw[0] / max_c).clamp(0.0, 1.0),
+            (raw[1] / max_c).clamp(0.0, 1.0),
+            (raw[2] / max_c).clamp(0.0, 1.0),
+        ];
+        let tinted = [
+            mix_f32(1.0, n[0], chroma_strength),
+            mix_f32(1.0, n[1], chroma_strength),
+            mix_f32(1.0, n[2], chroma_strength),
+        ];
+        let lum = (0.2126 * tinted[0] + 0.7152 * tinted[1] + 0.0722 * tinted[2]).max(0.2);
+        [tinted[0] / lum, tinted[1] / lum, tinted[2] / lum]
+    };
+
     let raw_amb_col = env
         .and_then(|e| e.amb_col)
-        .map(srgb_f32_to_linear)
-        .unwrap_or([0.65, 0.78, 1.0]);
+        .map(|c| norm_tint(c, 0.45))
+        .unwrap_or([0.92, 0.98, 1.08]);
     let raw_amb_str = env.and_then(|e| e.amb_str).unwrap_or(1.0).max(0.0);
     let raw_dir_col = env
         .and_then(|e| e.dir_col)
-        .map(srgb_f32_to_linear)
-        .unwrap_or([1.0, 0.99, 0.97]);
+        .map(|c| norm_tint(c, 0.55))
+        .unwrap_or([1.02, 1.00, 0.97]);
     let raw_dir_str = env.and_then(|e| e.dir_str).unwrap_or(2.0).max(0.0);
     let night_exp = env.and_then(|e| e.night_exp).unwrap_or(1.0).clamp(0.5, 2.5);
+    let is_ow_seasonal = env
+        .map(|e| matches!(e.key.as_str(), "OVERWORLD" | "WINTER" | "AUTUMN"))
+        .unwrap_or(false);
 
-    // Normalize 117 HD's arbitrary HDR strengths into a clean physical balance centered around 1.0 at midday.
-    // Overworld midday reference: amb=1.0, dir=4.0 => weighted sum ~ 0.36 + 0.64 = 1.00.
-    let amb_scale = (raw_amb_str / 3.2).clamp(0.08, 1.25);
-    let dir_scale = (raw_dir_str / 4.2).clamp(0.0, 1.25);
+    // Calibrate ambient/directional balance:
+    // - Overworld seasonal presets (OVERWORLD 1+4, WINTER 3.5+1.5, AUTUMN 0.3+1.7) preserve each
+    //   season's ambient-vs-sun contrast while anchoring midday total irradiance cleanly at ~1.25
+    //   (so Winter snow & Autumn fields stay bright like real 117 HD instead of going dim grey).
+    // - Underground / moody regional environments keep their native darker ratio.
+    let (amb_scale, dir_scale) = if is_ow_seasonal {
+        let total = (raw_amb_str + raw_dir_str).max(0.1);
+        let amb_frac = (raw_amb_str / total).clamp(0.32, 0.68);
+        let dir_frac = 1.0 - amb_frac;
+        (1.06 * amb_frac, 1.06 * dir_frac)
+    } else {
+        (
+            (raw_amb_str / 2.6).clamp(0.16, 1.25),
+            (raw_dir_str / 3.6).clamp(0.0, 1.25),
+        )
+    };
 
     let mut ambient_lin = [
         raw_amb_col[0] * amb_scale,
@@ -1936,34 +1972,34 @@ fn build_scene_lighting(
             } else {
                 alt_az_to_world_dir(38.0, 210.0)
             };
-            let moon_str = (0.14 + 0.20 * d.moon_illum) * (0.45 + 0.55 * profile.night_brightness);
+            let moon_str = (0.16 + 0.22 * d.moon_illum) * (0.45 + 0.55 * profile.night_brightness);
             for (dl, &mc) in directional_lin.iter_mut().zip(d.moon_dir_lin.iter()) {
                 *dl = mc * moon_str;
             }
         }
 
         // Shift ambient smoothly into deep night indigo while preserving playability via nightBrightness.
-        let night_floor = (0.16 + 0.24 * profile.night_brightness) * night_exp.sqrt();
+        let night_floor = (0.18 + 0.26 * profile.night_brightness) * night_exp.sqrt();
         for i in 0..3 {
             let night_amb = d.night_ambient_lin[i] * night_floor;
-            let dusk_amb = mix_f32(ambient_lin[i], d.horizon_lin[i] * 0.75, twilight * 0.55);
+            let dusk_amb = mix_f32(ambient_lin[i], d.horizon_lin[i] * 0.85, twilight * 0.50);
             ambient_lin[i] = mix_f32(night_amb, dusk_amb, day_factor);
             sky_bounce_lin[i] = mix_f32(
-                d.zenith_lin[i] * 0.25 + [0.03, 0.05, 0.10][i] * profile.night_brightness,
-                d.horizon_lin[i] * 0.24,
+                d.zenith_lin[i] * 0.28 + [0.04, 0.06, 0.12][i] * profile.night_brightness,
+                d.horizon_lin[i] * 0.28,
                 day_factor,
             );
         }
 
         // Keep dark nights gently boosted so compressed Discord MP4s never turn unreadable black.
-        exposure *= mix_f32(1.0, (0.78 + 0.38 * profile.night_brightness).clamp(0.55, 1.35), night_factor);
+        exposure *= mix_f32(1.0, (0.82 + 0.38 * profile.night_brightness).clamp(0.60, 1.38), night_factor);
     }
 
     // Ensure total irradiance never goes pitch-black on dark caves/underground defaults.
     let avg_irr = (ambient_lin[0] + ambient_lin[1] + ambient_lin[2]) / 3.0
         + (directional_lin[0] + directional_lin[1] + directional_lin[2]) / 3.0;
-    if avg_irr < 0.22 {
-        let boost = 0.22 / avg_irr.max(0.05);
+    if avg_irr < 0.26 {
+        let boost = 0.26 / avg_irr.max(0.05);
         for i in 0..3 {
             ambient_lin[i] *= boost;
             directional_lin[i] *= boost;
@@ -2003,11 +2039,12 @@ pub fn apply_seasonal_tile_hsl(
     match scene_gfx.seasonal_theme {
         SeasonalTheme::Winter => {
             // 117 HD `WINTER_GRASS` / `WINTER_DIRT` / `WINTER_GRUNGE` rule:
-            // Remap natural grass & earthy dirt (hue 6..=26, saturation >= 2, mid lightness) to cool crisp snow.
-            if (6..=26).contains(&h) && s >= 2 && (14..=96).contains(&l) {
-                let snow_l = (l + 40).min(116);
-                // Cool subtle ice-white hue (38, sat 1 for deep shadows, 0 for bright snow)
-                let snow_s = if snow_l < 86 { 1 } else { 0 };
+            // Remap natural grass & earthy dirt (hue 6..=26, saturation >= 2) to bright crisp snow
+            // (`L = 86..=114`) while preserving subtle hill-shading contrast from the original `l`.
+            if (6..=26).contains(&h) && s >= 2 && (10..=96).contains(&l) {
+                let snow_l = (86 + ((l - 10).max(0) * 28) / 86).clamp(86, 114);
+                // Cool subtle ice-white hue (38, sat 1 for shaded slopes, 0 for bright snow)
+                let snow_s = if snow_l < 100 { 1 } else { 0 };
                 let snow_h = if snow_s > 0 { 38 } else { 0 };
                 ((snow_h as u16) << 10) | ((snow_s as u16) << 7) | (snow_l as u16)
             } else {
@@ -2183,12 +2220,12 @@ pub fn apply_seasonal_foliage_to_model(
                 if is_evergreen {
                     // Frost-dusted pine needles
                     let new_s = (s - 1).max(1) as u16;
-                    let new_l = (l + 14).min(104) as u16;
+                    let new_l = (l + 18).min(104) as u16;
                     *fc = (((h as u16) << 10) | (new_s << 7) | new_l) as i16;
                 } else {
-                    // Snow-covered winter canopy (cool frosty white)
-                    let new_l = (l + 36).min(114) as u16;
-                    let new_s = if new_l < 84 { 1 } else { 0 };
+                    // Snow-covered winter canopy (crisp frosty white preserving shading variation)
+                    let new_l = (88 + ((l - 14).max(0) * 26) / 76).clamp(88, 114) as u16;
+                    let new_s = if new_l < 100 { 1 } else { 0 };
                     let new_h = if new_s > 0 { 38 } else { 0 };
                     *fc = (((new_h as u16) << 10) | (new_s << 7) | new_l) as i16;
                 }
@@ -2442,19 +2479,6 @@ fn hex_to_linear(hex: &str) -> [f32; 3] {
 }
 
 #[inline]
-fn srgb_f32_to_linear(c: [f32; 3]) -> [f32; 3] {
-    let conv = |v: f32| {
-        let n = (v / 255.0).max(0.0);
-        if n <= 0.04045 {
-            n / 12.92
-        } else {
-            ((n + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    [conv(c[0]), conv(c[1]), conv(c[2])]
-}
-
-#[inline]
 fn srgb_f32_to_u8(c: [f32; 3]) -> [u8; 3] {
     [
         c[0].clamp(0.0, 255.0) as u8,
@@ -2502,14 +2526,14 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     lut[idx.min(4095)]
 }
 
-/// Soft highlight rolloff: linear up to ~0.75, then smoothly compresses highlights into [0.75, 1.0].
+/// Soft highlight rolloff: linear up to ~0.80, then smoothly compresses highlights into [0.80, 1.0].
 #[inline]
 fn soft_filmic(x: f32) -> f32 {
-    if x <= 0.72 {
+    if x <= 0.80 {
         x.max(0.0)
     } else {
-        let excess = x - 0.72;
-        0.72 + 0.28 * (excess / (excess + 0.28))
+        let excess = x - 0.80;
+        0.80 + 0.20 * (excess / (excess + 0.20))
     }
 }
 

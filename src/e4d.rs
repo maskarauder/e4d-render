@@ -163,6 +163,13 @@ pub struct ClickEvent {
     /// Normalized canvas coordinates in `[0.0, 1.0]`.
     pub norm_x: f32,
     pub norm_y: f32,
+    /// Raw RuneLite canvas coordinates & canvas dimensions at click time (for aspect-exact mapping).
+    pub raw_x: f32,
+    pub raw_y: f32,
+    pub canvas_w: i32,
+    pub canvas_h: i32,
+    /// Optional OSRS widget interface group clicked (e.g. `149` inventory, `153` quest scroll).
+    pub group: Option<u32>,
     /// True for entity/action interactions (red cross), false for ground walk (yellow cross).
     pub is_action: bool,
 }
@@ -2619,12 +2626,21 @@ fn parse_click_event(
         .or_else(|| payload.get("action"))
         .and_then(|s| s.as_str())
         .unwrap_or("");
+    let group = payload
+        .get("group")
+        .and_then(|v| v.as_u64())
+        .map(|g| g as u32);
     let is_action = !matches!(kind, "" | "walk" | "WALK")
         && (payload.get("target").is_some() || !kind.is_empty());
     out.push(ClickEvent {
         t,
         norm_x: (x / cw as f64) as f32,
         norm_y: (y / ch as f64) as f32,
+        raw_x: x as f32,
+        raw_y: y as f32,
+        canvas_w: cw,
+        canvas_h: ch,
+        group,
         is_action,
     });
 }
@@ -2648,14 +2664,20 @@ fn parse_widget_event(t: f64, payload: &Value) -> Option<WidgetEvent> {
     }
 
     let group = payload.get("group").and_then(|x| x.as_u64())? as u32;
-    let whole = payload
-        .get("whole")
+    let closed = payload
+        .get("closed")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let withheld = payload
-        .get("withheld")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+    let whole = closed
+        || payload
+            .get("whole")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+    let withheld = closed
+        || payload
+            .get("withheld")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
     let parent = payload
         .get("parent")
         .and_then(|x| x.as_i64())
